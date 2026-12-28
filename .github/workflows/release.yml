@@ -2,100 +2,44 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag for manual runs (for example: v0.1.2)"
-        required: false
+        description: Published crate tag
+        required: true
         type: string
 
 permissions:
   contents: write
 
-env:
-  BIN_NAME: anapao
-
 jobs:
-  build:
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            use_cross: true
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            use_cross: true
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            use_cross: false
-          - os: macos-15
-            target: aarch64-apple-darwin
-            use_cross: false
-          - os: windows-2022
-            target: x86_64-pc-windows-msvc
-            use_cross: false
-
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
-          targets: ${{ matrix.target }}
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
 
-      - name: Setup cross
-        if: matrix.use_cross
-        uses: taiki-e/setup-cross-toolchain-action@b8d1a322a6009a2b7220f53996695778eef89b41 # v1
+      - name: Verify published crate against tag
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$TAG" = "v$version"
+          crate="anapao-$version.crate"
+          curl -fsS --retry 4 --retry-all-errors -o "$crate" "https://static.crates.io/crates/anapao/$crate"
+          tar -xOzf "$crate" "anapao-$version/.cargo_vcs_info.json" | jq -e --arg sha "$(git rev-parse HEAD)" '.git.sha1 == $sha and (.git.dirty | not)'
+          sha256sum "$crate" > "$crate.sha256"
+          awk -v section="[$version]" '/^## / { if (show) exit; show = $2 == section; next } show' CHANGELOG.md > notes.md
+          test -s notes.md
+
+      - uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2
         with:
-          target: ${{ matrix.target }}
-
-      - name: Restore Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-${{ runner.os }}-${{ matrix.target }}
-          save-if: ${{ github.event_name != 'pull_request' }}
-          cache-on-failure: true
-
-      - name: Resolve version
-        id: version
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
-        run: scripts/resolve-version.sh
-
-      - name: Build (unix)
-        if: runner.os != 'Windows'
-        run: TARGET=${{ matrix.target }} scripts/build-release.sh
-
-      - name: Build (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: scripts/build-release.ps1 -Target ${{ matrix.target }}
-
-      - name: Package (unix)
-        if: runner.os != 'Windows'
-        run: TARGET=${{ matrix.target }} VERSION=${{ steps.version.outputs.version }} BIN_NAME=${{ env.BIN_NAME }} scripts/package-release.sh
-
-      - name: Package (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: scripts/package-release.ps1 -Target ${{ matrix.target }} -Version ${{ steps.version.outputs.version }} -BinName ${{ env.BIN_NAME }}
-
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: dist-${{ matrix.target }}
-          path: dist/*
-
-      - name: Upload GitHub Release assets
-        if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
-        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2
-        with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          tag_name: ${{ env.TAG }}
+          body_path: notes.md
           fail_on_unmatched_files: true
-          files: dist/*
+          files: |
+            *.crate
+            *.crate.sha256

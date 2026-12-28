@@ -1,6 +1,6 @@
 [package]
 name = "anapao"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license-file = "LICENSE"
 rust-version = "1.85"
@@ -11,7 +11,7 @@ repository = "https://github.com/bnomei/anapao"
 documentation = "https://docs.rs/anapao"
 keywords = ["testing", "simulation", "deterministic", "stochastic", "monte-carlo"]
 categories = ["development-tools", "development-tools::testing"]
-exclude = [".DS_Store", "specs/**", "scripts/package-release.*"]
+exclude = [".DS_Store", "specs/**"]
 
 [features]
 default = []

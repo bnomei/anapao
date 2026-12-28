@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Changed
+- Resolve node references and formula inputs during compilation to reduce work per simulation step.
+- Reuse batch working memory and metric storage. Sequential batches reuse results from runs that
+  make no random draws while preserving each run's seed and aggregation order.
+- Reduce copying when capturing snapshots and writing JSON and CSV artifacts.
+
 ## [0.2.0] - 2026-07-13
 
 ### Added

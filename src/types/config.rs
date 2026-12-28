@@ -237,7 +237,7 @@ fn selection_is_empty<T>(selection: &Selection<T>) -> bool {
 /// Retention policy for batch aggregation output.
 ///
 /// Batch aggregation is intentionally narrower than per-run diagnostics: it
-/// controls only the metric series that become observable on a [`BatchReport`].
+/// controls only the metric series that become observable on a [`crate::types::BatchReport`].
 /// Node snapshots, variables, and transfer records have never had a batch
 /// report destination and therefore are not configurable here. Per-run terminal
 /// summaries remain available even when this policy is [`AggregationConfig::none`].
@@ -475,7 +475,7 @@ impl BatchRunTemplate {
     ///
     /// Only the legacy capture schedule and metric selection map to batch
     /// aggregation. Node, variable, and transfer capture settings never had a
-    /// corresponding [`BatchReport`] destination.
+    /// corresponding [`crate::types::BatchReport`] destination.
     #[deprecated(since = "0.2.0", note = "use BatchRunTemplate::with_aggregation()")]
     #[must_use]
     pub fn with_capture(self, capture: CaptureConfig) -> Self {

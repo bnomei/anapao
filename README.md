@@ -33,7 +33,7 @@ Add the library dependency:
 
 ```toml
 [dependencies]
-anapao = "0.1.0"
+anapao = "0.3.0"
 ```
 
 The crate does not install or expose a binary target; import `anapao` from your Rust code.
