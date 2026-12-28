@@ -34,7 +34,8 @@ permissions:
 jobs:
   codspeed:
     name: Run benchmarks
-    runs-on: ubuntu-latest
+    # The CodSpeed runner in action v4.11.0 does not support Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
@@ -43,7 +44,8 @@ jobs:
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: bench-${{ runner.os }}-${{ runner.arch }}
+          # Binaries cached on a newer image do not run here, so name the image.
+          shared-key: bench-ubuntu-24.04-${{ runner.arch }}
           save-if: ${{ github.event_name != 'pull_request' }}
           cache-on-failure: true
 
