@@ -7,7 +7,7 @@
 //! execution core used by single-run and batch paths.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
 };
 
@@ -18,7 +18,8 @@ use crate::events::{
 };
 use crate::expr::{CompiledExpr, ExprError, ExprRuntime};
 use crate::plan::{
-    CompiledEdge, CompiledTransfer, EdgeIndex, NodeIndex, TransferControl, TriggerTarget,
+    CompiledEdge, CompiledNode, CompiledTransfer, EdgeIndex, NodeIndex, RoutingPlan,
+    TransferControl, TriggerTarget,
 };
 use crate::rng::{rng_from_seed, BaseRng};
 use crate::stochastic::{
@@ -468,8 +469,8 @@ impl GateRuntimeState {
         }
 
         if lanes.len() == 2 {
-            let edge_index = lanes.iter().position(|lane| lane.edge_id.is_some());
-            let drop_index = lanes.iter().position(|lane| lane.edge_id.is_none());
+            let edge_index = lanes.iter().position(|lane| lane.target.is_some());
+            let drop_index = lanes.iter().position(|lane| lane.target.is_none());
             if let (Some(edge_index), Some(drop_index)) = (edge_index, drop_index) {
                 let edge_lane = &lanes[edge_index];
                 let drop_lane = &lanes[drop_index];
@@ -505,10 +506,10 @@ struct GateWeightedBalancer {
     scores: BTreeMap<GateLaneKey, f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum GateLaneKey {
     Drop,
-    Edge(EdgeId),
+    Edge(EdgeIndex),
 }
 
 fn compiled_plan_error(detail: impl Into<String>) -> RunError {
@@ -517,15 +518,15 @@ fn compiled_plan_error(detail: impl Into<String>) -> RunError {
 
 #[derive(Debug, Clone)]
 struct GateRoutingLane {
-    edge_id: Option<EdgeId>,
-    to_index: Option<usize>,
+    /// Edge and target node this lane feeds; `None` drops the token.
+    target: Option<(EdgeIndex, usize)>,
     weight: f64,
 }
 
 impl GateRoutingLane {
     fn lane_key(&self) -> GateLaneKey {
-        match &self.edge_id {
-            Some(edge_id) => GateLaneKey::Edge(edge_id.clone()),
+        match self.target {
+            Some((edge, _)) => GateLaneKey::Edge(edge),
             None => GateLaneKey::Drop,
         }
     }
@@ -545,181 +546,161 @@ enum GateBehavior {
     Mixed,
 }
 
-#[derive(Debug, Default)]
-struct TimelineRuntimeState {
-    delay_scheduled: BTreeMap<NodeId, BTreeMap<u64, f64>>,
-    delay_ready: BTreeMap<NodeId, f64>,
-    queue_ready: BTreeMap<NodeId, f64>,
-    queue_incoming: BTreeMap<NodeId, f64>,
-    release_budgets: BTreeMap<NodeId, f64>,
-}
-
-impl TimelineRuntimeState {
-    fn from_compiled(compiled: &CompiledScenario, state: &EngineState) -> Self {
-        let mut runtime = Self::default();
-
-        for (index, (node_id, _)) in compiled.nodes().enumerate() {
-            let value = canonicalize_float(state.node_values[index].max(0.0));
-            if value <= 0.0 {
-                continue;
-            }
-
-            match timeline_node_kind(compiled, node_id) {
-                Some(TimelineNodeKind::Delay) => {
-                    let ready_step = delay_steps_for_node(compiled, node_id);
-                    let schedule = runtime.delay_scheduled.entry(node_id.clone()).or_default();
-                    let slot = schedule.entry(ready_step).or_insert(0.0);
-                    *slot = canonicalize_float(*slot + value);
-                }
-                Some(TimelineNodeKind::Queue) => {
-                    runtime.queue_ready.insert(node_id.clone(), value);
-                }
-                None => {}
-            }
-        }
-
-        runtime
-    }
-
-    fn begin_step(&mut self, compiled: &CompiledScenario, step: u64) {
-        self.release_budgets.clear();
-
-        for node_id in compiled.node_ids() {
-            match timeline_node_kind(compiled, node_id) {
-                Some(TimelineNodeKind::Delay) => {
-                    let mut newly_ready = 0.0;
-                    if let Some(schedule) = self.delay_scheduled.get_mut(node_id) {
-                        let ready_steps = schedule
-                            .range(..=step)
-                            .map(|(ready_step, _)| *ready_step)
-                            .collect::<Vec<_>>();
-                        for ready_step in ready_steps {
-                            if let Some(amount) = schedule.remove(&ready_step) {
-                                newly_ready = canonicalize_float(newly_ready + amount);
-                            }
-                        }
-                    }
-
-                    if newly_ready > 0.0 {
-                        let slot = self.delay_ready.entry(node_id.clone()).or_insert(0.0);
-                        *slot = canonicalize_float(*slot + newly_ready);
-                    }
-
-                    let available = canonicalize_float(
-                        self.delay_ready.get(node_id).copied().unwrap_or(0.0).max(0.0),
-                    );
-                    if available > 0.0 {
-                        self.release_budgets.insert(node_id.clone(), available);
-                    }
-                }
-                Some(TimelineNodeKind::Queue) => {
-                    let ready = canonicalize_float(
-                        self.queue_ready.get(node_id).copied().unwrap_or(0.0).max(0.0),
-                    );
-                    if ready <= 0.0 {
-                        continue;
-                    }
-                    let per_step = queue_release_per_step_for_node(compiled, node_id) as f64;
-                    let available = canonicalize_float(ready.min(per_step));
-                    if available > 0.0 {
-                        self.release_budgets.insert(node_id.clone(), available);
-                    }
-                }
-                None => {}
-            }
-        }
-    }
-
-    fn finalize_step(&mut self) {
-        for (node_id, incoming) in std::mem::take(&mut self.queue_incoming) {
-            let slot = self.queue_ready.entry(node_id).or_insert(0.0);
-            *slot = canonicalize_float(*slot + incoming);
-        }
-        self.release_budgets.clear();
-    }
-
-    fn transfer_available_for_source(
-        &self,
-        compiled: &CompiledScenario,
-        state: &EngineState,
-        node_id: &NodeId,
-    ) -> Result<Option<f64>, RunError> {
-        if timeline_node_kind(compiled, node_id).is_none() {
-            return Ok(None);
-        }
-
-        let budget =
-            canonicalize_float(self.release_budgets.get(node_id).copied().unwrap_or(0.0).max(0.0));
-        let index = compiled
-            .node_index(node_id)
-            .ok_or_else(|| compiled_plan_error(format!("missing node projection `{node_id}`")))?;
-        let available = state.node_values[index].max(0.0);
-        Ok(Some(canonicalize_float(available.min(budget))))
-    }
-
-    fn record_release(&mut self, compiled: &CompiledScenario, node_id: &NodeId, transfer: f64) {
-        let Some(kind) = timeline_node_kind(compiled, node_id) else {
-            return;
-        };
-
-        let amount = canonicalize_float(transfer.max(0.0));
-        if amount <= 0.0 {
-            return;
-        }
-
-        if let Some(budget) = self.release_budgets.get_mut(node_id) {
-            *budget = canonicalize_float((*budget - amount).max(0.0));
-        }
-
-        match kind {
-            TimelineNodeKind::Delay => {
-                if let Some(ready) = self.delay_ready.get_mut(node_id) {
-                    *ready = canonicalize_float((*ready - amount).max(0.0));
-                }
-            }
-            TimelineNodeKind::Queue => {
-                if let Some(ready) = self.queue_ready.get_mut(node_id) {
-                    *ready = canonicalize_float((*ready - amount).max(0.0));
-                }
-            }
-        }
-    }
-
-    fn record_arrival(
-        &mut self,
-        compiled: &CompiledScenario,
-        node_id: &NodeId,
-        transfer: f64,
-        step: u64,
-    ) {
-        let Some(kind) = timeline_node_kind(compiled, node_id) else {
-            return;
-        };
-
-        let amount = canonicalize_float(transfer.max(0.0));
-        if amount <= 0.0 {
-            return;
-        }
-
-        match kind {
-            TimelineNodeKind::Delay => {
-                let ready_step = step.saturating_add(delay_steps_for_node(compiled, node_id));
-                let schedule = self.delay_scheduled.entry(node_id.clone()).or_default();
-                let slot = schedule.entry(ready_step).or_insert(0.0);
-                *slot = canonicalize_float(*slot + amount);
-            }
-            TimelineNodeKind::Queue => {
-                let slot = self.queue_incoming.entry(node_id.clone()).or_insert(0.0);
-                *slot = canonicalize_float(*slot + amount);
-            }
-        }
-    }
+/// Release bookkeeping for one delay or queue node.
+#[derive(Debug)]
+struct TimelineNode {
+    node: usize,
+    kind: TimelineNodeKind,
+    /// Delay arrivals as `(ready_step, amount)`. A node has one fixed delay, so
+    /// ready steps never decrease and matured entries sit at the front.
+    scheduled: VecDeque<(u64, f64)>,
+    ready: f64,
+    /// Queue arrivals held back until the step ends.
+    incoming: f64,
+    /// What this node may still release in the current step.
+    budget: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimelineNodeKind {
-    Delay,
-    Queue,
+    Delay { steps: u64 },
+    Queue { release_per_step: u64 },
+}
+
+impl TimelineNode {
+    fn schedule(&mut self, ready_step: u64, amount: f64) {
+        match self.scheduled.back_mut() {
+            Some((step, slot)) if *step == ready_step => {
+                *slot = canonicalize_float(*slot + amount);
+            }
+            _ => self.scheduled.push_back((ready_step, canonicalize_float(amount))),
+        }
+    }
+}
+
+/// Delay and queue nodes of one run, sorted by node index.
+#[derive(Debug)]
+struct TimelineRuntimeState {
+    nodes: Vec<TimelineNode>,
+}
+
+impl TimelineRuntimeState {
+    fn from_compiled(compiled: &CompiledScenario, state: &EngineState) -> Self {
+        let mut nodes = Vec::new();
+
+        for (index, (_, node)) in compiled.nodes().enumerate() {
+            let kind = match node.behavior() {
+                NodeBehavior::Delay(config) => {
+                    TimelineNodeKind::Delay { steps: config.delay_steps().get() }
+                }
+                NodeBehavior::Queue(config) => {
+                    TimelineNodeKind::Queue { release_per_step: config.release_per_step().get() }
+                }
+                _ => continue,
+            };
+            let mut entry = TimelineNode {
+                node: index,
+                kind,
+                scheduled: VecDeque::new(),
+                ready: 0.0,
+                incoming: 0.0,
+                budget: 0.0,
+            };
+
+            let value = canonicalize_float(state.node_values[index].max(0.0));
+            if value > 0.0 {
+                match kind {
+                    TimelineNodeKind::Delay { steps } => entry.schedule(steps, value),
+                    TimelineNodeKind::Queue { .. } => entry.ready = value,
+                }
+            }
+            nodes.push(entry);
+        }
+
+        Self { nodes }
+    }
+
+    fn begin_step(&mut self, step: u64) {
+        for entry in &mut self.nodes {
+            let available = match entry.kind {
+                TimelineNodeKind::Delay { .. } => {
+                    let mut newly_ready = 0.0;
+                    while let Some(&(ready_step, amount)) = entry.scheduled.front() {
+                        if ready_step > step {
+                            break;
+                        }
+                        newly_ready = canonicalize_float(newly_ready + amount);
+                        entry.scheduled.pop_front();
+                    }
+                    if newly_ready > 0.0 {
+                        entry.ready = canonicalize_float(entry.ready + newly_ready);
+                    }
+                    canonicalize_float(entry.ready.max(0.0))
+                }
+                TimelineNodeKind::Queue { release_per_step } => {
+                    let ready = canonicalize_float(entry.ready.max(0.0));
+                    canonicalize_float(ready.min(release_per_step as f64))
+                }
+            };
+            entry.budget = available;
+        }
+    }
+
+    fn finalize_step(&mut self) {
+        for entry in &mut self.nodes {
+            if entry.incoming > 0.0 {
+                entry.ready = canonicalize_float(entry.ready + entry.incoming);
+                entry.incoming = 0.0;
+            }
+        }
+    }
+
+    fn position(&self, node: usize) -> Option<usize> {
+        self.nodes.binary_search_by_key(&node, |entry| entry.node).ok()
+    }
+
+    /// Returns what a delay or queue source may still release; `None` for other nodes.
+    fn transfer_available_for_source(&self, state: &EngineState, node: usize) -> Option<f64> {
+        let budget = canonicalize_float(self.nodes[self.position(node)?].budget.max(0.0));
+        let available = state.node_values[node].max(0.0);
+        Some(canonicalize_float(available.min(budget)))
+    }
+
+    fn record_release(&mut self, node: usize, transfer: f64) {
+        let Some(position) = self.position(node) else {
+            return;
+        };
+
+        let amount = canonicalize_float(transfer.max(0.0));
+        if amount <= 0.0 {
+            return;
+        }
+
+        let entry = &mut self.nodes[position];
+        entry.budget = canonicalize_float((entry.budget - amount).max(0.0));
+        entry.ready = canonicalize_float((entry.ready - amount).max(0.0));
+    }
+
+    fn record_arrival(&mut self, node: usize, transfer: f64, step: u64) {
+        let Some(position) = self.position(node) else {
+            return;
+        };
+
+        let amount = canonicalize_float(transfer.max(0.0));
+        if amount <= 0.0 {
+            return;
+        }
+
+        let entry = &mut self.nodes[position];
+        match entry.kind {
+            TimelineNodeKind::Delay { steps } => {
+                entry.schedule(step.saturating_add(steps), amount);
+            }
+            TimelineNodeKind::Queue { .. } => {
+                entry.incoming = canonicalize_float(entry.incoming + amount);
+            }
+        }
+    }
 }
 
 fn sample_variable_source(source: &VariableSourceSpec, rng: &mut BaseRng) -> Option<f64> {
@@ -836,7 +817,7 @@ fn run_collected<C: RunCollector>(
     let mut state = init_state(compiled);
     let runtime = ExprRuntime::new();
     let expression_cache = ExpressionPlanRef::new(compiled);
-    let step_plan = compiled.routing();
+    let mut transfer_phase = TransferPhase::new(compiled);
     let mut variables = VariableRuntimeState::from_compiled(compiled, config.seed);
     let mut gates = GateRuntimeState::from_seed(config.seed);
     let mut timeline = TimelineRuntimeState::from_compiled(compiled, &state);
@@ -877,10 +858,10 @@ fn run_collected<C: RunCollector>(
         variables.refresh_for_step(attempted_step);
 
         apply_source_generation(compiled, &mut state);
-        timeline.begin_step(compiled, attempted_step);
+        timeline.begin_step(attempted_step);
         apply_edge_transfers(
             compiled,
-            step_plan,
+            &mut transfer_phase,
             &mut state,
             &runtime,
             &expression_cache,
@@ -972,17 +953,64 @@ fn apply_source_generation(compiled: &CompiledScenario, state: &mut EngineState)
     }
 }
 
-#[derive(Debug, Default)]
+/// Trigger flags raised during one step, indexed by node and edge.
+#[derive(Debug)]
 struct StepTriggers {
-    nodes: BTreeSet<NodeId>,
-    edges: BTreeSet<EdgeId>,
+    nodes: Vec<bool>,
+    edges: Vec<bool>,
+    grew: bool,
 }
 
-#[derive(Debug, Clone)]
+impl StepTriggers {
+    fn raise(&mut self, targets: &[TriggerTarget]) {
+        for target in targets {
+            let flag = match target {
+                TriggerTarget::Node(node) => &mut self.nodes[node.value()],
+                TriggerTarget::Edge(edge) => &mut self.edges[edge.value()],
+            };
+            self.grew |= !*flag;
+            *flag = true;
+        }
+    }
+}
+
+/// Step-local transfer bookkeeping, allocated once per run and reset each step.
+#[derive(Debug)]
+struct TransferPhase {
+    triggers: StepTriggers,
+    /// Settled flag per controller and position in its group list.
+    settled: Vec<[bool; 4]>,
+}
+
+impl TransferPhase {
+    fn new(compiled: &CompiledScenario) -> Self {
+        Self {
+            triggers: StepTriggers {
+                nodes: vec![false; compiled.node_count()],
+                edges: vec![false; compiled.edge_count()],
+                grew: false,
+            },
+            settled: vec![[false; 4]; compiled.routing().controllers().len()],
+        }
+    }
+
+    fn begin_step(&mut self, routing: &RoutingPlan, state: &EngineState) {
+        self.settled.fill([false; 4]);
+        self.triggers.nodes.fill(false);
+        self.triggers.edges.fill(false);
+        for (source, targets) in routing.passive_state_triggers() {
+            let source_state = state.node_values[source.value()];
+            if !source_state.is_finite() || source_state <= 0.0 {
+                continue;
+            }
+            self.triggers.raise(targets);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct EdgeTransferPlan {
-    edge_id: EdgeId,
-    from_node_id: NodeId,
-    to_node_id: NodeId,
+    edge: EdgeIndex,
     from_index: usize,
     to_index: usize,
     requested: f64,
@@ -991,16 +1019,14 @@ struct EdgeTransferPlan {
 
 /// Applies resource transfers for one step, iterating control groups to a fixpoint.
 ///
-/// A single forward pass over `node_order` cannot fire a passive controller that
-/// sorts *before* the gate that triggers it mid-step. Triggers only grow within a
-/// step and emission is idempotent (`BTreeSet` insert), so each pass settles newly
-/// eligible groups without double-transferring already settled ones. Pure
-/// TriggerGates can add triggers without settling a group; trigger growth alone
-/// counts as progress so earlier controllers can be revisited.
+/// A single forward pass over the controllers cannot fire a passive controller
+/// that sorts *before* the gate that triggers it mid-step. Triggers only grow
+/// within a step and settled groups never fire twice, so another pass can change
+/// something only when the last one raised a new trigger.
 #[allow(clippy::too_many_arguments)]
 fn apply_edge_transfers(
     compiled: &CompiledScenario,
-    step_plan: &crate::plan::RoutingPlan,
+    phase: &mut TransferPhase,
     state: &mut EngineState,
     runtime: &ExprRuntime,
     expression_cache: &ExpressionPlanRef<'_>,
@@ -1010,48 +1036,31 @@ fn apply_edge_transfers(
     step: u64,
     transfer_collector: &mut dyn TransferCollector,
 ) -> Result<(), RunError> {
-    let mut triggers = collect_step_triggers(compiled, step_plan, state);
-    let mut settled_groups: BTreeSet<(usize, TransferControl)> = BTreeSet::new();
+    let routing = compiled.routing();
+    phase.begin_step(routing, state);
+    let TransferPhase { triggers, settled } = phase;
 
     loop {
-        let mut progress = false;
-        let triggers_before = triggers.nodes.len() + triggers.edges.len();
+        triggers.grew = false;
 
-        for (node_index, node_id) in compiled.node_ids().iter().enumerate() {
-            let gate_behavior = gate_behavior_for_node(compiled, node_id);
+        for (controller, settled) in routing.controllers().iter().zip(settled.iter_mut()) {
+            let node_index = controller.node.value();
+            let node = compiled.node_at(node_index);
             let mut node_acted = false;
-            let mut had_resource_groups = false;
-            let controller = NodeIndex::new(node_index);
 
-            for control in [
-                TransferControl::PullAny,
-                TransferControl::PullAll,
-                TransferControl::PushAny,
-                TransferControl::PushAll,
-            ] {
-                let Some(edge_ids) = step_plan.resource_group(controller, control) else {
-                    continue;
-                };
-                had_resource_groups = true;
-
-                if settled_groups.contains(&(node_index, control)) {
+            for ((control, edge_ids), settled) in controller.groups.iter().zip(settled.iter_mut()) {
+                if *settled || !controller_can_fire(node, state, node_index, edge_ids, triggers) {
                     continue;
                 }
+                *settled = true;
 
-                if !controller_can_fire(compiled, state, node_id, edge_ids, &triggers) {
-                    continue;
-                }
-
-                settled_groups.insert((node_index, control));
-                progress = true;
-
-                let acted = if should_use_gate_routing(compiled, node_id, control, edge_ids)? {
+                let acted = if should_use_gate_routing(compiled, node_index, *control, edge_ids)? {
                     apply_gate_edge_group(
                         compiled,
                         state,
-                        node_id,
+                        node_index,
                         edge_ids,
-                        control,
+                        *control,
                         runtime,
                         expression_cache,
                         runtime_variables,
@@ -1094,26 +1103,22 @@ fn apply_edge_transfers(
                 node_acted |= acted;
             }
 
-            match gate_behavior {
-                GateBehavior::Mixed if node_acted => {
-                    append_node_trigger_outputs(compiled, step_plan, node_id, &mut triggers);
+            let raises_outputs = match gate_behavior(node) {
+                GateBehavior::Mixed => node_acted,
+                GateBehavior::Trigger if controller.groups.is_empty() => {
+                    controller_can_fire(node, state, node_index, &[], triggers)
                 }
-                GateBehavior::Trigger => {
-                    let trigger_gate_acted = if had_resource_groups {
-                        node_acted
-                    } else {
-                        controller_can_fire(compiled, state, node_id, &[], &triggers)
-                    };
-                    if trigger_gate_acted {
-                        append_node_trigger_outputs(compiled, step_plan, node_id, &mut triggers);
-                    }
+                GateBehavior::Trigger => node_acted,
+                GateBehavior::None | GateBehavior::Sorting => false,
+            };
+            if raises_outputs {
+                if let Some(targets) = routing.trigger_outputs(controller.node) {
+                    triggers.raise(targets);
                 }
-                GateBehavior::None | GateBehavior::Sorting | GateBehavior::Mixed => {}
             }
         }
 
-        let triggers_grew = triggers.nodes.len() + triggers.edges.len() > triggers_before;
-        if !progress && !triggers_grew {
+        if !triggers.grew {
             break;
         }
     }
@@ -1137,10 +1142,11 @@ fn apply_any_edge_group(
     for edge_id in edge_ids {
         let compiled_edge = compiled.edge_at(*edge_id);
         let from_available_override =
-            timeline.transfer_available_for_source(compiled, state, compiled_edge.from())?;
+            timeline.transfer_available_for_source(state, compiled_edge.source_index());
         let Some(plan) = plan_edge_transfer_any(
             compiled,
             state,
+            *edge_id,
             compiled_edge,
             runtime,
             expression_cache,
@@ -1150,7 +1156,7 @@ fn apply_any_edge_group(
         else {
             continue;
         };
-        apply_transfer_plan(compiled, state, plan, timeline, step, transfer_collector)?;
+        apply_transfer_plan(compiled, state, plan, timeline, step, transfer_collector);
         acted = true;
     }
     Ok(acted)
@@ -1179,10 +1185,11 @@ fn apply_all_edge_group(
     for edge_id in edge_ids {
         let compiled_edge = compiled.edge_at(*edge_id);
         let from_available_override =
-            timeline.transfer_available_for_source(compiled, state, compiled_edge.from())?;
+            timeline.transfer_available_for_source(state, compiled_edge.source_index());
         let Some(plan) = plan_edge_transfer_all(
             compiled,
             state,
+            *edge_id,
             compiled_edge,
             runtime,
             expression_cache,
@@ -1214,7 +1221,7 @@ fn apply_all_edge_group(
     }
 
     for plan in plans {
-        apply_transfer_plan(compiled, state, plan, timeline, step, transfer_collector)?;
+        apply_transfer_plan(compiled, state, plan, timeline, step, transfer_collector);
     }
 
     Ok(true)
@@ -1237,7 +1244,7 @@ fn required_resource(
 
 fn should_use_gate_routing(
     compiled: &CompiledScenario,
-    node_id: &NodeId,
+    node_index: usize,
     control: TransferControl,
     edge_ids: &[EdgeIndex],
 ) -> Result<bool, RunError> {
@@ -1245,7 +1252,7 @@ fn should_use_gate_routing(
         return Ok(false);
     }
     if !matches!(
-        gate_behavior_for_node(compiled, node_id),
+        gate_behavior(compiled.node_at(node_index)),
         GateBehavior::Sorting | GateBehavior::Mixed
     ) {
         return Ok(false);
@@ -1259,7 +1266,7 @@ fn should_use_gate_routing(
                 edge.id()
             )));
         };
-        if edge.from() != node_id || resource.token_size().get() != 1 {
+        if edge.source_index() != node_index || resource.token_size().get() != 1 {
             return Ok(false);
         }
     }
@@ -1270,7 +1277,7 @@ fn should_use_gate_routing(
 fn apply_gate_edge_group(
     compiled: &CompiledScenario,
     state: &mut EngineState,
-    node_id: &NodeId,
+    from_index: usize,
     edge_ids: &[EdgeIndex],
     control: TransferControl,
     runtime: &ExprRuntime,
@@ -1281,6 +1288,7 @@ fn apply_gate_edge_group(
     step: u64,
     transfer_collector: &mut dyn TransferCollector,
 ) -> Result<bool, RunError> {
+    let node_id = compiled.node_id_at_index(NodeIndex::new(from_index));
     let routing = match gate_routing_for_group(
         compiled,
         state,
@@ -1319,9 +1327,6 @@ fn apply_gate_edge_group(
         }
     };
 
-    let from_index = compiled
-        .node_index(node_id)
-        .ok_or_else(|| compiled_plan_error(format!("missing node projection `{node_id}`")))?;
     let available_tokens = state.node_values[from_index].max(0.0).floor() as u64;
     if available_tokens == 0 {
         return Ok(false);
@@ -1340,17 +1345,10 @@ fn apply_gate_edge_group(
             continue;
         };
 
-        if lane.edge_id.is_none() {
+        let Some((edge, to_index)) = lane.target else {
             let value = &mut state.node_values[from_index];
             *value = canonicalize_float(*value - 1.0);
             acted = true;
-            continue;
-        }
-
-        let Some(selected_edge_id) = lane.edge_id.as_ref() else {
-            continue;
-        };
-        let Some(to_index) = lane.to_index else {
             continue;
         };
         if to_index == from_index {
@@ -1359,24 +1357,11 @@ fn apply_gate_edge_group(
         apply_transfer_plan(
             compiled,
             state,
-            EdgeTransferPlan {
-                edge_id: selected_edge_id.clone(),
-                from_node_id: node_id.clone(),
-                to_node_id: compiled
-                    .node_id_at(to_index)
-                    .ok_or_else(|| {
-                        compiled_plan_error(format!("missing node projection at index {to_index}"))
-                    })?
-                    .clone(),
-                from_index,
-                to_index,
-                requested: 1.0,
-                transfer: 1.0,
-            },
+            EdgeTransferPlan { edge, from_index, to_index, requested: 1.0, transfer: 1.0 },
             timeline,
             step,
             transfer_collector,
-        )?;
+        );
         acted = true;
     }
 
@@ -1430,11 +1415,7 @@ fn gate_routing_for_group(
             GateWeightKind::Chance => seen_chance = true,
         }
 
-        lanes.push(GateRoutingLane {
-            edge_id: Some(compiled_edge.id().clone()),
-            to_index: Some(to_index),
-            weight,
-        });
+        lanes.push(GateRoutingLane { target: Some((*edge_id, to_index)), weight });
     }
 
     if lanes.is_empty() {
@@ -1458,8 +1439,7 @@ fn gate_routing_for_group(
     let uses_percentage_scale = seen_percentage || (seen_chance && !seen_ratio);
     if uses_percentage_scale && total_weight + f64::EPSILON < 100.0 {
         lanes.push(GateRoutingLane {
-            edge_id: None,
-            to_index: None,
+            target: None,
             weight: canonicalize_float(100.0 - total_weight),
         });
     }
@@ -1513,9 +1493,11 @@ fn gate_weight_for_edge(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_edge_transfer_any(
     compiled: &CompiledScenario,
     state: &EngineState,
+    edge: EdgeIndex,
     compiled_edge: &CompiledEdge,
     runtime: &ExprRuntime,
     expression_cache: &ExpressionPlanRef<'_>,
@@ -1545,20 +1527,14 @@ fn plan_edge_transfer_any(
         return Ok(None);
     }
 
-    Ok(Some(EdgeTransferPlan {
-        edge_id: compiled_edge.id().clone(),
-        from_node_id: compiled_edge.from().clone(),
-        to_node_id: compiled_edge.to().clone(),
-        from_index,
-        to_index,
-        requested,
-        transfer,
-    }))
+    Ok(Some(EdgeTransferPlan { edge, from_index, to_index, requested, transfer }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_edge_transfer_all(
     compiled: &CompiledScenario,
     state: &EngineState,
+    edge: EdgeIndex,
     compiled_edge: &CompiledEdge,
     runtime: &ExprRuntime,
     expression_cache: &ExpressionPlanRef<'_>,
@@ -1588,15 +1564,7 @@ fn plan_edge_transfer_all(
         return Ok(None);
     }
 
-    Ok(Some(EdgeTransferPlan {
-        edge_id: compiled_edge.id().clone(),
-        from_node_id: compiled_edge.from().clone(),
-        to_node_id: compiled_edge.to().clone(),
-        from_index,
-        to_index,
-        requested,
-        transfer,
-    }))
+    Ok(Some(EdgeTransferPlan { edge, from_index, to_index, requested, transfer }))
 }
 
 fn apply_transfer_plan(
@@ -1606,112 +1574,50 @@ fn apply_transfer_plan(
     timeline: &mut TimelineRuntimeState,
     step: u64,
     transfer_collector: &mut dyn TransferCollector,
-) -> Result<(), RunError> {
-    let transfer = accepted_arrival(compiled, state, plan.to_index, plan.transfer)?;
+) {
+    let transfer = accepted_arrival(compiled, state, plan.to_index, plan.transfer);
 
     state.node_values[plan.from_index] =
         canonicalize_float(state.node_values[plan.from_index] - transfer);
     state.node_values[plan.to_index] =
         canonicalize_float(state.node_values[plan.to_index] + transfer);
 
-    let from_node_id = compiled.node_id_at(plan.from_index).ok_or_else(|| {
-        compiled_plan_error(format!("missing node projection at index {}", plan.from_index))
-    })?;
-    let to_node_id = compiled.node_id_at(plan.to_index).ok_or_else(|| {
-        compiled_plan_error(format!("missing node projection at index {}", plan.to_index))
-    })?;
-    timeline.record_release(compiled, from_node_id, transfer);
-    timeline.record_arrival(compiled, to_node_id, transfer, step);
+    timeline.record_release(plan.from_index, transfer);
+    timeline.record_arrival(plan.to_index, transfer, step);
 
     if transfer_collector.wants_transfer_records() {
+        let edge = compiled.edge_at(plan.edge);
         transfer_collector.record_transfer(TransferRecord {
             step,
-            edge_id: plan.edge_id,
-            from_node_id: plan.from_node_id,
-            to_node_id: plan.to_node_id,
+            edge_id: edge.id().clone(),
+            from_node_id: edge.from().clone(),
+            to_node_id: edge.to().clone(),
             requested_amount: canonicalize_float(plan.requested),
             transferred_amount: canonicalize_float(transfer),
         });
     }
-    Ok(())
-}
-
-fn collect_step_triggers(
-    compiled: &CompiledScenario,
-    step_plan: &crate::plan::RoutingPlan,
-    state: &EngineState,
-) -> StepTriggers {
-    let mut triggers = StepTriggers::default();
-
-    for (source_node_index, targets) in step_plan.passive_state_triggers() {
-        let source_state = state.node_values[source_node_index.value()];
-        if !source_state.is_finite() || source_state <= 0.0 {
-            continue;
-        }
-        append_trigger_targets(compiled, targets, &mut triggers);
-    }
-
-    triggers
-}
-
-fn append_node_trigger_outputs(
-    compiled: &CompiledScenario,
-    step_plan: &crate::plan::RoutingPlan,
-    node_id: &NodeId,
-    triggers: &mut StepTriggers,
-) {
-    if let Some(node_index) = compiled.node_index(node_id) {
-        if let Some(targets) = step_plan.trigger_outputs(NodeIndex::new(node_index)) {
-            append_trigger_targets(compiled, targets, triggers);
-        }
-    }
-}
-
-fn append_trigger_targets(
-    compiled: &CompiledScenario,
-    targets: &[TriggerTarget],
-    triggers: &mut StepTriggers,
-) {
-    for target in targets {
-        match target {
-            TriggerTarget::Node(node_index) => {
-                triggers.nodes.insert(compiled.node_id_at_index(*node_index).clone());
-            }
-            TriggerTarget::Edge(edge_index) => {
-                triggers.edges.insert(compiled.edge_at(*edge_index).id().clone());
-            }
-        }
-    }
 }
 
 fn controller_can_fire(
-    compiled: &CompiledScenario,
+    node: &CompiledNode,
     state: &EngineState,
-    node_id: &NodeId,
+    node_index: usize,
     edge_ids: &[EdgeIndex],
     triggers: &StepTriggers,
 ) -> bool {
-    match trigger_mode_for_node(compiled, node_id) {
+    match node_mode(node).map_or(&TriggerMode::Automatic, |mode| &mode.trigger_mode) {
         TriggerMode::Automatic => true,
         TriggerMode::Interactive => false,
         TriggerMode::Enabling => state.step == 0,
         TriggerMode::Passive => {
-            triggers.nodes.contains(node_id)
-                || edge_ids
-                    .iter()
-                    .any(|edge_id| triggers.edges.contains(compiled.edge_at(*edge_id).id()))
+            triggers.nodes[node_index] || edge_ids.iter().any(|edge| triggers.edges[edge.value()])
         }
         TriggerMode::Custom(_) => true,
     }
 }
 
-fn trigger_mode_for_node(compiled: &CompiledScenario, node_id: &NodeId) -> TriggerMode {
-    let mode = node_mode_for_node(compiled, node_id);
-    mode.map(|m| m.trigger_mode.clone()).unwrap_or(TriggerMode::Automatic)
-}
-
-fn gate_behavior_for_node(compiled: &CompiledScenario, node_id: &NodeId) -> GateBehavior {
-    match compiled.required_node(node_id).behavior() {
+fn gate_behavior(node: &CompiledNode) -> GateBehavior {
+    match node.behavior() {
         NodeBehavior::SortingGate(_) => GateBehavior::Sorting,
         NodeBehavior::TriggerGate(_) => GateBehavior::Trigger,
         NodeBehavior::MixedGate(_) => GateBehavior::Mixed,
@@ -1719,34 +1625,12 @@ fn gate_behavior_for_node(compiled: &CompiledScenario, node_id: &NodeId) -> Gate
     }
 }
 
-fn timeline_node_kind(compiled: &CompiledScenario, node_id: &NodeId) -> Option<TimelineNodeKind> {
-    match compiled.required_node(node_id).behavior() {
-        NodeBehavior::Delay(_) => Some(TimelineNodeKind::Delay),
-        NodeBehavior::Queue(_) => Some(TimelineNodeKind::Queue),
-        _ => None,
-    }
-}
-
-fn delay_steps_for_node(compiled: &CompiledScenario, node_id: &NodeId) -> u64 {
-    match compiled.required_node(node_id).behavior() {
-        NodeBehavior::Delay(config) => config.delay_steps().get(),
-        _ => unreachable!("timeline routing only calls delay helper for checked delay nodes"),
-    }
-}
-
-fn queue_release_per_step_for_node(compiled: &CompiledScenario, node_id: &NodeId) -> u64 {
-    match compiled.required_node(node_id).behavior() {
-        NodeBehavior::Queue(config) => config.release_per_step().get(),
-        _ => unreachable!("timeline routing only calls queue helper for checked queue nodes"),
-    }
-}
-
 /// Returns the configured capacity of a capacity-bounded target node. Both Pool
 /// and Queue nodes treat `capacity` as a hard upper bound on the value they store
 /// (validation rejects an over-capacity initial value for each), so both are
 /// enforced at runtime. Other node kinds have no stored-value capacity.
-fn node_capacity_for_node(compiled: &CompiledScenario, node_id: &NodeId) -> Option<u64> {
-    match compiled.required_node(node_id).behavior() {
+fn node_capacity(node: &CompiledNode) -> Option<u64> {
+    match node.behavior() {
         NodeBehavior::Pool(config) => config.capacity(),
         NodeBehavior::Queue(config) => config.capacity().map(NonZeroU64::get),
         _ => None,
@@ -1764,23 +1648,17 @@ fn accepted_arrival(
     state: &EngineState,
     to_index: usize,
     transfer: f64,
-) -> Result<f64, RunError> {
-    let node_id = compiled.node_id_at(to_index).ok_or_else(|| {
-        compiled_plan_error(format!("missing node projection at index {to_index}"))
-    })?;
-    let Some(capacity) = node_capacity_for_node(compiled, node_id) else {
-        return Ok(transfer);
+) -> f64 {
+    let Some(capacity) = node_capacity(compiled.node_at(to_index)) else {
+        return transfer;
     };
     let held = state.node_values[to_index].max(0.0);
     let remaining = canonicalize_float((capacity as f64 - held).max(0.0));
-    Ok(canonicalize_float(transfer.min(remaining)))
+    canonicalize_float(transfer.min(remaining))
 }
 
-fn node_mode_for_node<'a>(
-    compiled: &'a CompiledScenario,
-    node_id: &NodeId,
-) -> Option<&'a NodeModeConfig> {
-    match compiled.required_node(node_id).behavior() {
+fn node_mode(node: &CompiledNode) -> Option<&NodeModeConfig> {
+    match node.behavior() {
         NodeBehavior::Pool(config) => Some(config.mode()),
         NodeBehavior::Drain(config) => Some(config.mode()),
         NodeBehavior::SortingGate(config) => Some(config.mode()),
@@ -2296,6 +2174,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::error::RunError;
+    use crate::plan::EdgeIndex;
     use crate::rng::rng_from_seed;
     use crate::stochastic::{sample_closed_interval, sample_from_list, sample_from_matrix};
     use crate::types::{
@@ -2413,19 +2292,16 @@ mod tests {
         let gate_id = NodeId::fixture("gate");
         let mut gates = GateRuntimeState::from_seed(42);
 
-        let lane = |edge_id: &str| GateRoutingLane {
-            edge_id: Some(EdgeId::fixture(edge_id)),
-            to_index: Some(0),
-            weight: 1.0,
-        };
+        let lane =
+            |edge: usize| GateRoutingLane { target: Some((EdgeIndex::new(edge), 0)), weight: 1.0 };
 
         let first = gates
-            .pick_deterministic_target(&gate_id, &[lane("edge-a"), lane("edge-b")])
+            .pick_deterministic_target(&gate_id, &[lane(0), lane(1)])
             .expect("first pick should exist");
         assert_eq!(first, 0, "first tie should pick the first lane");
 
         let second = gates
-            .pick_deterministic_target(&gate_id, &[lane("edge-c"), lane("edge-d")])
+            .pick_deterministic_target(&gate_id, &[lane(2), lane(3)])
             .expect("second pick should exist");
         assert_eq!(
             second, 0,

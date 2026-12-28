@@ -75,10 +75,19 @@ pub(crate) enum TriggerTarget {
     Edge(EdgeIndex),
 }
 
+/// One node that can act in the transfer phase, with its resource groups in
+/// [`TransferControl`] order. Trigger gates own no groups but still act.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Controller {
+    pub(crate) node: NodeIndex,
+    pub(crate) groups: Box<[(TransferControl, Box<[EdgeIndex]>)]>,
+}
+
 /// Resolved routing data used unchanged by every run.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RoutingPlan {
-    resource_groups_by_controller: BTreeMap<NodeIndex, BTreeMap<TransferControl, Box<[EdgeIndex]>>>,
+    /// Acting nodes in node-index order; every other node is a transfer no-op.
+    controllers: Box<[Controller]>,
     passive_state_triggers: Box<[(NodeIndex, Box<[TriggerTarget]>)]>,
     trigger_outputs_by_source: BTreeMap<NodeIndex, Box<[TriggerTarget]>>,
 }
@@ -183,21 +192,13 @@ impl CompiledScenario {
         }))
     }
 
-    /// Returns a node whose identity was already resolved by checked compilation.
-    ///
-    /// Engine callers use this only for IDs derived from the immutable plan; a
-    /// missing entry is therefore an invariant breach, never a runtime default.
-    pub(crate) fn required_node(&self, id: &NodeId) -> &CompiledNode {
-        &self.0.nodes[self.0.node_index_by_id[id].0]
-    }
-
     /// Returns a node index whose identity was already resolved by compilation.
     pub(crate) fn required_node_index(&self, id: &NodeId) -> usize {
         self.0.node_index_by_id[id].0
     }
 
-    pub(crate) fn node_id_at(&self, index: usize) -> Option<&NodeId> {
-        self.0.nodes.get(index).map(|node| &node.id)
+    pub(crate) fn node_at(&self, index: usize) -> &CompiledNode {
+        &self.0.nodes[index]
     }
 
     pub(crate) fn nodes(&self) -> impl Iterator<Item = (&NodeId, &CompiledNode)> {
@@ -329,8 +330,13 @@ impl RoutingPlan {
         node_index_by_id: &BTreeMap<NodeId, NodeIndex>,
         edge_index_by_id: &BTreeMap<EdgeId, EdgeIndex>,
     ) -> Self {
-        let mut resource_groups_by_controller =
+        let mut groups_by_controller =
             BTreeMap::<NodeIndex, BTreeMap<TransferControl, Vec<EdgeIndex>>>::new();
+        for (node_id, node) in nodes {
+            if matches!(node.behavior(), NodeBehavior::TriggerGate(_)) {
+                groups_by_controller.entry(node_index_by_id[node_id]).or_default();
+            }
+        }
         let mut passive_state_triggers = Vec::new();
         let mut trigger_outputs_by_source = BTreeMap::<NodeIndex, Vec<TriggerTarget>>::new();
 
@@ -349,7 +355,7 @@ impl RoutingPlan {
                         (source, normalized_action_mode(action_mode_for_node(nodes, edge.from())))
                     }
                 };
-                resource_groups_by_controller
+                groups_by_controller
                     .entry(controller)
                     .or_default()
                     .entry(control)
@@ -369,16 +375,14 @@ impl RoutingPlan {
             }
         }
         Self {
-            resource_groups_by_controller: resource_groups_by_controller
+            controllers: groups_by_controller
                 .into_iter()
-                .map(|(controller, groups)| {
-                    (
-                        controller,
-                        groups
-                            .into_iter()
-                            .map(|(control, edges)| (control, edges.into_boxed_slice()))
-                            .collect(),
-                    )
+                .map(|(node, groups)| Controller {
+                    node,
+                    groups: groups
+                        .into_iter()
+                        .map(|(control, edges)| (control, edges.into_boxed_slice()))
+                        .collect(),
                 })
                 .collect(),
             passive_state_triggers: passive_state_triggers.into_boxed_slice(),
@@ -389,12 +393,8 @@ impl RoutingPlan {
         }
     }
 
-    pub(crate) fn resource_group(
-        &self,
-        controller: NodeIndex,
-        control: TransferControl,
-    ) -> Option<&[EdgeIndex]> {
-        self.resource_groups_by_controller.get(&controller)?.get(&control).map(Box::as_ref)
+    pub(crate) fn controllers(&self) -> &[Controller] {
+        &self.controllers
     }
 
     pub(crate) fn passive_state_triggers(&self) -> &[(NodeIndex, Box<[TriggerTarget]>)] {
@@ -541,7 +541,9 @@ impl CompiledEdge {
 mod tests {
     use std::sync::Arc;
 
-    use super::{CompiledScenario, EdgeIndex, NodeIndex, TransferControl, TriggerTarget};
+    use super::{
+        CompiledScenario, Controller, EdgeIndex, NodeIndex, TransferControl, TriggerTarget,
+    };
     use crate::{
         testkit::{deterministic_run_config, fixture_scenario},
         types::{
@@ -660,8 +662,14 @@ mod tests {
         assert!(compiled.expressions().state(EdgeIndex::new(2)).is_none());
 
         assert_eq!(
-            compiled.routing().resource_group(NodeIndex::new(0), TransferControl::PushAny),
-            Some([EdgeIndex::new(0)].as_slice())
+            compiled.routing().controllers(),
+            [Controller {
+                node: NodeIndex::new(0),
+                groups: Box::new([(
+                    TransferControl::PushAny,
+                    Box::from([EdgeIndex::new(0)].as_slice())
+                )]),
+            }]
         );
         assert_eq!(
             compiled.routing().trigger_outputs(NodeIndex::new(0)),
