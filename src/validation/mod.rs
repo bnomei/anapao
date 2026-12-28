@@ -6,6 +6,7 @@
 //! batch configs are checked separately so execution never starts with zero step
 //! budgets or empty capture strides.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::LazyLock;
@@ -51,24 +52,31 @@ fn resolve_endpoints(
     spec: &ScenarioSpec,
     node_ids: &[&NodeId],
 ) -> Result<Vec<CompiledEdge>, SetupError> {
+    let positions = node_ids
+        .iter()
+        .enumerate()
+        .map(|(position, node_id)| (*node_id, NodeIndex::new(position)))
+        .collect::<HashMap<_, _>>();
     let resolve = |edge_id: &EdgeId, end: &str, node_id: &NodeId| {
-        node_ids.binary_search(&node_id).map(NodeIndex::new).map_err(|_| {
-            SetupError::InvalidGraphReference {
-                graph: format!("scenario[{}].nodes", spec.id),
-                reference: with_available_ids_hint(
-                    format!("edges.{edge_id}.{end} references missing nodes.{node_id}"),
-                    "node IDs",
-                    available_node_ids(spec),
-                ),
-            }
+        positions.get(node_id).copied().ok_or_else(|| SetupError::InvalidGraphReference {
+            graph: format!("scenario[{}].nodes", spec.id),
+            reference: with_available_ids_hint(
+                format!("edges.{edge_id}.{end} references missing nodes.{node_id}"),
+                "node IDs",
+                available_node_ids(spec),
+            ),
         })
     };
     let mut edges = Vec::with_capacity(spec.edges.len());
+    let mut previous = None::<(&NodeId, NodeIndex)>;
     for (edge_id, edge) in &spec.edges {
-        edges.push(CompiledEdge {
-            source: resolve(edge_id, "from", &edge.from)?,
-            target: resolve(edge_id, "to", &edge.to)?,
-        });
+        // Edges of one source tend to sort next to each other.
+        let source = match previous {
+            Some((node_id, source)) if *node_id == edge.from => source,
+            _ => resolve(edge_id, "from", &edge.from)?,
+        };
+        previous = Some((&edge.from, source));
+        edges.push(CompiledEdge { source, target: resolve(edge_id, "to", &edge.to)? });
     }
     Ok(edges)
 }
