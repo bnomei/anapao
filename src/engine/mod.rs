@@ -24,17 +24,21 @@ use crate::plan::{
 use crate::rng::{rng_from_seed, BaseRng};
 use crate::stochastic::{
     sample_chance_percent, sample_closed_interval, sample_from_list, sample_from_matrix,
-    sample_weighted_index,
+    weighted_index_sampler, WeightedIndexSampler,
 };
 use crate::types::{
     AggregationConfig, CaptureConfig, CaptureSchedule, EdgeId, EndConditionSpec, ManifestRef,
     MetricKey, NodeBehavior, NodeId, NodeModeConfig, NodeSnapshot, RunConfig, RunReport, Selection,
-    SeriesPoint, SeriesTable, StateConnectionRole, StateTarget, TransferRecord, TriggerMode,
-    VariableSnapshot, VariableSourceSpec, VariableUpdateTiming,
+    SeriesPoint, SeriesTable, TransferRecord, TriggerMode, VariableSnapshot, VariableSourceSpec,
+    VariableUpdateTiming,
 };
 use crate::CompiledScenario;
 
 const VALUE_SCALE: f64 = 1_000_000.0;
+/// Largest magnitude whose product with [`VALUE_SCALE`] stays below 2^53.
+const WHOLE_NUMBER_LIMIT: f64 = 9.0e9;
+/// 1.5 * 2^52: adding and subtracting it rounds a small value to an integer.
+const WHOLE_SNAP: f64 = 6_755_399_441_055_744.0;
 const VARIABLE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0001;
 const GATE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0002;
 
@@ -418,105 +422,117 @@ impl VariableRuntimeState {
 #[derive(Debug)]
 struct GateRuntimeState {
     rng: BaseRng,
-    weighted_balancers: BTreeMap<NodeId, GateWeightedBalancer>,
+    /// Weighted round-robin score per gate node and lane from its last routing.
+    balancers: BTreeMap<usize, Vec<(Option<EdgeIndex>, f64)>>,
 }
 
 impl GateRuntimeState {
     fn from_seed(seed: u64) -> Self {
-        Self { rng: rng_from_seed(seed ^ GATE_RNG_SALT), weighted_balancers: BTreeMap::new() }
+        Self { rng: rng_from_seed(seed ^ GATE_RNG_SALT), balancers: BTreeMap::new() }
     }
 
-    fn pick_deterministic_target(
+    /// Resolves what every token of one routing pass shares: weights and tables.
+    fn picker(
         &mut self,
-        gate_id: &NodeId,
+        gate: usize,
+        mode: GateRoutingMode,
         lanes: &[GateRoutingLane],
-    ) -> Option<usize> {
-        if lanes.is_empty() {
-            return None;
-        }
+    ) -> GatePicker<'_> {
+        match mode {
+            GateRoutingMode::Deterministic => {
+                let total_weight = total_lane_weight(lanes);
+                if !total_weight.is_finite() || total_weight <= 0.0 {
+                    return GatePicker::Closed;
+                }
 
-        let total_weight =
-            lanes.iter().fold(0.0, |acc, lane| canonicalize_float(acc + lane.weight.max(0.0)));
-        if !total_weight.is_finite() || total_weight <= 0.0 {
-            return None;
-        }
-
-        let balancer = self.weighted_balancers.entry(gate_id.clone()).or_default();
-        let lane_keys = lanes.iter().map(GateRoutingLane::lane_key).collect::<Vec<_>>();
-        let active_keys = lane_keys.iter().cloned().collect::<BTreeSet<_>>();
-        balancer.scores.retain(|key, _| active_keys.contains(key));
-        for (lane_key, lane) in lane_keys.iter().zip(lanes.iter()) {
-            let score = balancer.scores.entry(lane_key.clone()).or_insert(0.0);
-            *score = canonicalize_float(*score + lane.weight);
-        }
-
-        let mut selected = None::<usize>;
-        let mut selected_score = f64::NEG_INFINITY;
-        for (index, lane_key) in lane_keys.iter().enumerate() {
-            let score = balancer.scores.get(lane_key).copied().unwrap_or(0.0);
-            if score > selected_score + f64::EPSILON {
-                selected_score = score;
-                selected = Some(index);
+                // Lanes that sat out keep no history; new lanes start at zero.
+                let scores = self.balancers.entry(gate).or_default();
+                let known = std::mem::take(scores);
+                scores.extend(lanes.iter().map(|lane| {
+                    let edge = lane.edge();
+                    let score = known.iter().find(|(key, _)| *key == edge);
+                    (edge, score.map_or(0.0, |(_, score)| *score))
+                }));
+                GatePicker::Balanced { scores, total_weight }
             }
+            GateRoutingMode::Chance => self.chance_picker(lanes),
         }
-
-        if let Some(target) = selected {
-            if let Some(score) = balancer.scores.get_mut(&lane_keys[target]) {
-                *score = canonicalize_float(*score - total_weight);
-            }
-            return Some(target);
-        }
-
-        None
     }
 
-    fn pick_chance_target(&mut self, lanes: &[GateRoutingLane]) -> Option<usize> {
-        if lanes.is_empty() {
-            return None;
-        }
-
+    fn chance_picker(&mut self, lanes: &[GateRoutingLane]) -> GatePicker<'_> {
         if lanes.len() == 2 {
-            let edge_index = lanes.iter().position(|lane| lane.target.is_some());
-            let drop_index = lanes.iter().position(|lane| lane.target.is_none());
-            if let (Some(edge_index), Some(drop_index)) = (edge_index, drop_index) {
-                let edge_lane = &lanes[edge_index];
-                let drop_lane = &lanes[drop_index];
-                let total =
-                    canonicalize_float(edge_lane.weight.max(0.0) + drop_lane.weight.max(0.0));
+            let edge = lanes.iter().position(|lane| lane.target.is_some());
+            let drop = lanes.iter().position(|lane| lane.target.is_none());
+            if let (Some(edge), Some(drop)) = (edge, drop) {
+                let edge_weight = lanes[edge].weight.max(0.0);
+                let total = canonicalize_float(edge_weight + lanes[drop].weight.max(0.0));
                 if total > 0.0 {
-                    let edge_percent =
-                        canonicalize_float(edge_lane.weight.max(0.0) / total * 100.0);
-                    let route_to_edge = sample_chance_percent(edge_percent, &mut self.rng).ok()?;
-                    return Some(if route_to_edge { edge_index } else { drop_index });
+                    let percent = canonicalize_float(edge_weight / total * 100.0);
+                    return GatePicker::Percent { percent, edge, drop, rng: &mut self.rng };
                 }
             }
         }
 
-        let mut weights = Vec::with_capacity(lanes.len());
-        let mut has_non_zero = false;
-        for lane in lanes {
-            let weight = canonicalize_float(lane.weight.max(0.0));
-            has_non_zero |= weight > 0.0;
-            weights.push(weight);
+        let weights =
+            lanes.iter().map(|lane| canonicalize_float(lane.weight.max(0.0))).collect::<Vec<_>>();
+        match weighted_index_sampler(&weights) {
+            Ok(sampler) => GatePicker::Weighted { sampler, rng: &mut self.rng },
+            Err(_) => GatePicker::Closed,
         }
-        if !has_non_zero {
-            return None;
-        }
-
-        let index = sample_weighted_index(&weights, &mut self.rng).ok()?;
-        lanes.get(index).map(|_| index)
     }
 }
 
-#[derive(Debug, Default)]
-struct GateWeightedBalancer {
-    scores: BTreeMap<GateLaneKey, f64>,
+/// Picks one lane per token for a single routing pass of one gate.
+#[derive(Debug)]
+enum GatePicker<'a> {
+    /// No lane can ever be picked.
+    Closed,
+    Balanced {
+        scores: &'a mut [(Option<EdgeIndex>, f64)],
+        total_weight: f64,
+    },
+    Percent {
+        percent: f64,
+        edge: usize,
+        drop: usize,
+        rng: &'a mut BaseRng,
+    },
+    Weighted {
+        sampler: WeightedIndexSampler,
+        rng: &'a mut BaseRng,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum GateLaneKey {
-    Drop,
-    Edge(EdgeIndex),
+impl GatePicker<'_> {
+    fn pick(&mut self, lanes: &[GateRoutingLane]) -> Option<usize> {
+        match self {
+            Self::Closed => None,
+            Self::Balanced { scores, total_weight } => {
+                let mut selected = None::<usize>;
+                let mut selected_score = f64::NEG_INFINITY;
+                for (index, ((_, score), lane)) in scores.iter_mut().zip(lanes).enumerate() {
+                    *score = canonicalize_float(*score + lane.weight);
+                    if *score > selected_score + f64::EPSILON {
+                        selected_score = *score;
+                        selected = Some(index);
+                    }
+                }
+
+                let (_, score) = &mut scores[selected?];
+                *score = canonicalize_float(*score - *total_weight);
+                selected
+            }
+            Self::Percent { percent, edge, drop, rng } => {
+                let route_to_edge = sample_chance_percent(*percent, rng).ok()?;
+                Some(if route_to_edge { *edge } else { *drop })
+            }
+            Self::Weighted { sampler, rng } => Some(sampler.sample(rng)),
+        }
+    }
+}
+
+fn total_lane_weight(lanes: &[GateRoutingLane]) -> f64 {
+    lanes.iter().fold(0.0, |acc, lane| canonicalize_float(acc + lane.weight.max(0.0)))
 }
 
 fn compiled_plan_error(detail: impl Into<String>) -> RunError {
@@ -531,11 +547,8 @@ struct GateRoutingLane {
 }
 
 impl GateRoutingLane {
-    fn lane_key(&self) -> GateLaneKey {
-        match self.target {
-            Some((edge, _)) => GateLaneKey::Edge(edge),
-            None => GateLaneKey::Drop,
-        }
+    fn edge(&self) -> Option<EdgeIndex> {
+        self.target.map(|(edge, _)| edge)
     }
 }
 
@@ -1344,16 +1357,11 @@ fn apply_gate_edge_group(
         return Ok(false);
     }
 
+    let (mode, lanes) = routing;
+    let mut picker = gates.picker(from_index, mode, &lanes);
     let mut acted = false;
     for _ in 0..available_tokens {
-        let selected = match routing.0 {
-            GateRoutingMode::Deterministic => gates.pick_deterministic_target(node_id, &routing.1),
-            GateRoutingMode::Chance => gates.pick_chance_target(&routing.1),
-        };
-        let Some(selected_index) = selected else {
-            continue;
-        };
-        let Some(lane) = routing.1.get(selected_index) else {
+        let Some(lane) = picker.pick(&lanes).map(|index| &lanes[index]) else {
             continue;
         };
 
@@ -1442,8 +1450,7 @@ fn gate_routing_for_group(
         });
     }
 
-    let total_weight =
-        lanes.iter().fold(0.0, |acc, lane| canonicalize_float(acc + lane.weight.max(0.0)));
+    let total_weight = total_lane_weight(&lanes);
     if total_weight <= 0.0 || !total_weight.is_finite() {
         return Ok(None);
     }
@@ -1696,23 +1703,15 @@ fn apply_state_connections(
     expression_cache: &ExpressionPlanRef<'_>,
     runtime_variables: &BTreeMap<String, f64>,
 ) -> Result<(), RunError> {
+    let modifiers = compiled.routing().node_modifiers();
+    if modifiers.is_empty() {
+        return Ok(());
+    }
     let mut next_step_node_deltas = vec![0.0; state.node_values.len()];
 
-    for compiled_edge in compiled.edges() {
+    for edge in modifiers {
+        let compiled_edge = compiled.edge_at(*edge);
         let edge_id = compiled_edge.id();
-        if !compiled_edge.enabled() {
-            continue;
-        }
-
-        let Some(state_config) = compiled_edge.state() else {
-            continue;
-        };
-        if !matches!(state_config.role(), StateConnectionRole::Modifier)
-            || !matches!(state_config.target(), StateTarget::Node)
-        {
-            continue;
-        }
-
         let from_index = compiled_edge.source_index();
         let to_index = compiled_edge.target_index();
 
@@ -2149,7 +2148,13 @@ fn selected<T: Ord>(selection: &Selection<T>, value: &T) -> bool {
         || matches!(selection, Selection::Only(values) if values.contains(value))
 }
 
+/// Rounds to six decimals, half away from zero, and normalizes `-0.0` to `0.0`.
 fn canonicalize_float(value: f64) -> f64 {
+    // Whole numbers in this range survive scaling exactly, so rounding cannot
+    // change them. Token flow is almost entirely whole numbers.
+    if value.abs() <= WHOLE_NUMBER_LIMIT && (value + WHOLE_SNAP) - WHOLE_SNAP == value {
+        return value + 0.0;
+    }
     if !value.is_finite() {
         return value;
     }
@@ -2193,7 +2198,10 @@ mod tests {
     };
     use crate::validation::compile_scenario;
 
-    use super::{run_single, GateRoutingLane, GateRuntimeState, VALUE_SCALE, VARIABLE_RNG_SALT};
+    use super::{
+        run_single, GateRoutingLane, GateRoutingMode, GateRuntimeState, VALUE_SCALE,
+        VARIABLE_RNG_SALT,
+    };
 
     #[test]
     fn run_single_is_deterministic_for_same_inputs() {
@@ -2296,20 +2304,19 @@ mod tests {
 
     #[test]
     fn deterministic_gate_balancer_uses_lane_identity_not_position() {
-        let gate_id = NodeId::fixture("gate");
         let mut gates = GateRuntimeState::from_seed(42);
 
         let lane =
             |edge: usize| GateRoutingLane { target: Some((EdgeIndex::new(edge), 0)), weight: 1.0 };
 
-        let first = gates
-            .pick_deterministic_target(&gate_id, &[lane(0), lane(1)])
-            .expect("first pick should exist");
+        let mut pick = |lanes: &[GateRoutingLane]| {
+            gates.picker(0, GateRoutingMode::Deterministic, lanes).pick(lanes)
+        };
+
+        let first = pick(&[lane(0), lane(1)]).expect("first pick should exist");
         assert_eq!(first, 0, "first tie should pick the first lane");
 
-        let second = gates
-            .pick_deterministic_target(&gate_id, &[lane(2), lane(3)])
-            .expect("second pick should exist");
+        let second = pick(&[lane(2), lane(3)]).expect("second pick should exist");
         assert_eq!(
             second, 0,
             "new lane identities should not inherit prior index-scoped balancer history"

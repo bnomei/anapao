@@ -12,7 +12,7 @@ use crate::{
     types::{
         ActionMode, ConnectionSpec, EdgeId, EndConditionSpec, MetricKey, NodeBehavior, NodeId,
         NodeModeConfig, ResourceConnection, ScenarioEdge, ScenarioId, ScenarioNode, ScenarioSpec,
-        StateConnection, StateConnectionRole, StateTarget, VariableRuntimeConfig,
+        StateConnectionRole, StateTarget, VariableRuntimeConfig,
     },
 };
 
@@ -88,6 +88,8 @@ pub(crate) struct Controller {
 pub(crate) struct RoutingPlan {
     /// Acting nodes in node-index order; every other node is a transfer no-op.
     controllers: Box<[Controller]>,
+    /// Enabled modifier edges that write their target node, in edge order.
+    node_modifiers: Box<[EdgeIndex]>,
     passive_state_triggers: Box<[(NodeIndex, Box<[TriggerTarget]>)]>,
     trigger_outputs_by_source: BTreeMap<NodeIndex, Box<[TriggerTarget]>>,
 }
@@ -115,7 +117,6 @@ pub(crate) struct CompiledEdge {
     to: NodeId,
     transfer: Option<CompiledTransfer>,
     connection: ConnectionSpec,
-    enabled: bool,
     from_index: NodeIndex,
     to_index: NodeIndex,
 }
@@ -213,10 +214,6 @@ impl CompiledScenario {
 
     pub(crate) fn node_id_at_index(&self, index: NodeIndex) -> &NodeId {
         &self.0.nodes[index.value()].id
-    }
-
-    pub(crate) fn edges(&self) -> impl Iterator<Item = &CompiledEdge> {
-        self.0.edges.iter()
     }
 
     pub(crate) fn node_index(&self, id: &NodeId) -> Option<usize> {
@@ -343,6 +340,7 @@ impl RoutingPlan {
                 groups_by_controller.entry(node_index_by_id[node_id]).or_default();
             }
         }
+        let mut node_modifiers = Vec::new();
         let mut passive_state_triggers = Vec::new();
         let mut trigger_outputs_by_source = BTreeMap::<NodeIndex, Vec<TriggerTarget>>::new();
 
@@ -371,6 +369,11 @@ impl RoutingPlan {
             let ConnectionSpec::State(state) = edge.connection() else {
                 continue;
             };
+            if matches!(state.role(), StateConnectionRole::Modifier)
+                && matches!(state.target(), StateTarget::Node)
+            {
+                node_modifiers.push(edge_index);
+            }
             if !matches!(state.role(), StateConnectionRole::Trigger) {
                 continue;
             }
@@ -391,6 +394,7 @@ impl RoutingPlan {
                         .collect(),
                 })
                 .collect(),
+            node_modifiers: node_modifiers.into_boxed_slice(),
             passive_state_triggers: passive_state_triggers.into_boxed_slice(),
             trigger_outputs_by_source: trigger_outputs_by_source
                 .into_iter()
@@ -401,6 +405,10 @@ impl RoutingPlan {
 
     pub(crate) fn controllers(&self) -> &[Controller] {
         &self.controllers
+    }
+
+    pub(crate) fn node_modifiers(&self) -> &[EdgeIndex] {
+        &self.node_modifiers
     }
 
     pub(crate) fn passive_state_triggers(&self) -> &[(NodeIndex, Box<[TriggerTarget]>)] {
@@ -504,7 +512,6 @@ impl CompiledEdge {
             to: edge.to().clone(),
             transfer,
             connection: edge.connection().clone(),
-            enabled: edge.enabled(),
             from_index: NodeIndex(from_index),
             to_index: NodeIndex(to_index),
         }
@@ -527,17 +534,6 @@ impl CompiledEdge {
             (ConnectionSpec::Resource(connection), Some(transfer)) => Some((connection, transfer)),
             _ => None,
         }
-    }
-
-    pub(crate) fn state(&self) -> Option<&StateConnection> {
-        match &self.connection {
-            ConnectionSpec::State(connection) => Some(connection),
-            ConnectionSpec::Resource(_) => None,
-        }
-    }
-
-    pub(crate) fn enabled(&self) -> bool {
-        self.enabled
     }
 
     pub(crate) fn source_index(&self) -> usize {

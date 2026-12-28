@@ -197,8 +197,18 @@ pub fn sample_from_matrix(values: &[Vec<f64>], rng: &mut BaseRng) -> Result<f64,
     Ok(row[col_index])
 }
 
-/// Samples one index according to positive weights.
-pub fn sample_weighted_index(weights: &[f64], rng: &mut BaseRng) -> Result<usize, SetupError> {
+/// Weighted index distribution for repeated draws; a single weight never draws.
+#[derive(Debug)]
+pub(crate) struct WeightedIndexSampler(Option<WeightedAliasIndex<f64>>);
+
+impl WeightedIndexSampler {
+    pub(crate) fn sample(&self, rng: &mut BaseRng) -> usize {
+        self.0.as_ref().map_or(0, |distribution| distribution.sample(rng))
+    }
+}
+
+/// Validates positive weights and builds their sampler.
+pub(crate) fn weighted_index_sampler(weights: &[f64]) -> Result<WeightedIndexSampler, SetupError> {
     if weights.is_empty() {
         return Err(invalid_parameter(
             "weighted_index.weights",
@@ -216,7 +226,7 @@ pub fn sample_weighted_index(weights: &[f64], rng: &mut BaseRng) -> Result<usize
     }
 
     if weights.len() == 1 {
-        return Ok(0);
+        return Ok(WeightedIndexSampler(None));
     }
 
     let distribution = WeightedAliasIndex::new(weights.to_vec()).map_err(|err| {
@@ -225,7 +235,12 @@ pub fn sample_weighted_index(weights: &[f64], rng: &mut BaseRng) -> Result<usize
             format!("invalid weighted index distribution: {err}"),
         )
     })?;
-    Ok(distribution.sample(rng))
+    Ok(WeightedIndexSampler(Some(distribution)))
+}
+
+/// Samples one index according to positive weights.
+pub fn sample_weighted_index(weights: &[f64], rng: &mut BaseRng) -> Result<usize, SetupError> {
+    Ok(weighted_index_sampler(weights)?.sample(rng))
 }
 
 /// Samples a boolean outcome from a percent chance in `[0, +inf)`.
