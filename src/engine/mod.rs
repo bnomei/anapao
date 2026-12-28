@@ -6,10 +6,7 @@
 //! events. Callers should prefer [`crate::Simulator`]; this module is the
 //! execution core used by single-run and batch paths.
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    num::NonZeroU64,
-};
+use std::collections::{BTreeMap, VecDeque};
 
 use smallvec::SmallVec;
 
@@ -20,8 +17,9 @@ use crate::events::{
 };
 use crate::expr::{CompiledExpr, ExprError};
 use crate::plan::{
-    node_mode, CompiledEdge, CompiledNode, CompiledTransfer, ControlGroup, EdgeIndex, EndCondition,
-    FormulaInput, NodeIndex, ResourceEdge, RoutingPlan, TransferControl, TriggerTarget,
+    CompiledEdge, CompiledTransfer, ControlGroup, Controller, EdgeIndex, EndCondition, FireRule,
+    FormulaInput, NodeIndex, ResourceEdge, RoutingPlan, TimelineNodeKind, TransferControl,
+    TriggerTarget,
 };
 use crate::rng::{rng_from_seed, BaseRng};
 use crate::stochastic::{
@@ -29,9 +27,9 @@ use crate::stochastic::{
     weighted_index_sampler, WeightedIndexSampler,
 };
 use crate::types::{
-    AggregationConfig, CaptureConfig, CaptureSchedule, MetricKey, NodeBehavior, NodeSnapshot,
-    RunConfig, RunReport, Selection, SeriesPoint, SeriesTable, TransferRecord, TriggerMode,
-    VariableRuntimeConfig, VariableSnapshot, VariableSourceSpec, VariableUpdateTiming,
+    AggregationConfig, CaptureConfig, CaptureSchedule, MetricKey, NodeSnapshot, RunConfig,
+    RunReport, Selection, SeriesPoint, SeriesTable, TransferRecord, VariableRuntimeConfig,
+    VariableSnapshot, VariableSourceSpec, VariableUpdateTiming,
 };
 use crate::CompiledScenario;
 
@@ -40,6 +38,8 @@ const VALUE_SCALE: f64 = 1_000_000.0;
 const WHOLE_NUMBER_LIMIT: f64 = 9.0e9;
 /// 1.5 * 2^52: adding and subtracting it rounds a small value to an integer.
 const WHOLE_SNAP: f64 = 6_755_399_441_055_744.0;
+/// 2^52: floats this large have no fractional part.
+const FRACTION_LIMIT: f64 = 4_503_599_627_370_496.0;
 const VARIABLE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0001;
 const GATE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0002;
 
@@ -535,18 +535,9 @@ enum GateRoutingMode {
     Chance,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GateBehavior {
-    None,
-    Sorting,
-    Trigger,
-    Mixed,
-}
-
 /// Release bookkeeping for one delay or queue node.
 #[derive(Debug)]
-struct TimelineNode {
-    node: usize,
+struct TimelineEntry {
     kind: TimelineNodeKind,
     /// Delay arrivals as `(ready_step, amount)`. A node has one fixed delay, so
     /// ready steps never decrease and matured entries sit at the front.
@@ -558,13 +549,7 @@ struct TimelineNode {
     budget: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TimelineNodeKind {
-    Delay { steps: u64 },
-    Queue { release_per_step: u64 },
-}
-
-impl TimelineNode {
+impl TimelineEntry {
     fn schedule(&mut self, ready_step: u64, amount: f64) {
         match self.scheduled.back_mut() {
             Some((step, slot)) if *step == ready_step => {
@@ -575,28 +560,17 @@ impl TimelineNode {
     }
 }
 
-/// Delay and queue nodes of one run, sorted by node index.
+/// Delay and queue nodes of one run, in plan order.
 #[derive(Debug)]
 struct TimelineRuntimeState {
-    nodes: Vec<TimelineNode>,
+    entries: Vec<TimelineEntry>,
 }
 
 impl TimelineRuntimeState {
     fn from_compiled(compiled: &CompiledScenario, state: &EngineState) -> Self {
-        let mut nodes = Vec::new();
-
-        for (index, node) in compiled.nodes().iter().enumerate() {
-            let kind = match node.behavior() {
-                NodeBehavior::Delay(config) => {
-                    TimelineNodeKind::Delay { steps: config.delay_steps().get() }
-                }
-                NodeBehavior::Queue(config) => {
-                    TimelineNodeKind::Queue { release_per_step: config.release_per_step().get() }
-                }
-                _ => continue,
-            };
-            let mut entry = TimelineNode {
-                node: index,
+        let entries = compiled.timeline_nodes().iter().map(|timeline_node| {
+            let kind = timeline_node.kind;
+            let mut entry = TimelineEntry {
                 kind,
                 scheduled: VecDeque::new(),
                 ready: 0.0,
@@ -604,21 +578,20 @@ impl TimelineRuntimeState {
                 budget: 0.0,
             };
 
-            let value = canonicalize_float(state.node_values[index].max(0.0));
+            let value = canonicalize_float(state.node_values[timeline_node.node.value()].max(0.0));
             if value > 0.0 {
                 match kind {
                     TimelineNodeKind::Delay { steps } => entry.schedule(steps, value),
                     TimelineNodeKind::Queue { .. } => entry.ready = value,
                 }
             }
-            nodes.push(entry);
-        }
-
-        Self { nodes }
+            entry
+        });
+        Self { entries: entries.collect() }
     }
 
     fn begin_step(&mut self, step: u64) {
-        for entry in &mut self.nodes {
+        for entry in &mut self.entries {
             let available = match entry.kind {
                 TimelineNodeKind::Delay { .. } => {
                     let mut newly_ready = 0.0;
@@ -644,7 +617,7 @@ impl TimelineRuntimeState {
     }
 
     fn finalize_step(&mut self) {
-        for entry in &mut self.nodes {
+        for entry in &mut self.entries {
             if entry.incoming > 0.0 {
                 entry.ready = canonicalize_float(entry.ready + entry.incoming);
                 entry.incoming = 0.0;
@@ -652,43 +625,30 @@ impl TimelineRuntimeState {
         }
     }
 
-    fn position(&self, node: usize) -> Option<usize> {
-        self.nodes.binary_search_by_key(&node, |entry| entry.node).ok()
+    /// Returns what the delay or queue at `slot` may still release of `held`.
+    fn releasable(&self, slot: usize, held: f64) -> f64 {
+        let budget = canonicalize_float(self.entries[slot].budget.max(0.0));
+        canonicalize_float(held.max(0.0).min(budget))
     }
 
-    /// Returns what a delay or queue source may still release; `None` for other nodes.
-    fn transfer_available_for_source(&self, state: &EngineState, node: usize) -> Option<f64> {
-        let budget = canonicalize_float(self.nodes[self.position(node)?].budget.max(0.0));
-        let available = state.node_values[node].max(0.0);
-        Some(canonicalize_float(available.min(budget)))
-    }
-
-    fn record_release(&mut self, node: usize, transfer: f64) {
-        let Some(position) = self.position(node) else {
-            return;
-        };
-
+    fn record_release(&mut self, slot: usize, transfer: f64) {
         let amount = canonicalize_float(transfer.max(0.0));
         if amount <= 0.0 {
             return;
         }
 
-        let entry = &mut self.nodes[position];
+        let entry = &mut self.entries[slot];
         entry.budget = canonicalize_float((entry.budget - amount).max(0.0));
         entry.ready = canonicalize_float((entry.ready - amount).max(0.0));
     }
 
-    fn record_arrival(&mut self, node: usize, transfer: f64, step: u64) {
-        let Some(position) = self.position(node) else {
-            return;
-        };
-
+    fn record_arrival(&mut self, slot: usize, transfer: f64, step: u64) {
         let amount = canonicalize_float(transfer.max(0.0));
         if amount <= 0.0 {
             return;
         }
 
-        let entry = &mut self.nodes[position];
+        let entry = &mut self.entries[slot];
         match entry.kind {
             TimelineNodeKind::Delay { steps } => {
                 entry.schedule(step.saturating_add(steps), amount);
@@ -716,13 +676,7 @@ type EmitEvent<'a> = &'a mut dyn FnMut(RunEvent) -> Result<(), RunError>;
 
 /// Builds initial engine state from compiled node defaults and tracked metrics.
 pub(crate) fn init_state(compiled: &CompiledScenario) -> EngineState {
-    let node_values = compiled
-        .nodes()
-        .iter()
-        .map(|node| canonicalize_float(node.initial_value()))
-        .collect::<Vec<_>>();
-
-    EngineState { step: 0, node_values }
+    EngineState { step: 0, node_values: compiled.initial_values().to_vec() }
 }
 
 /// Advances one run from init to completion without streaming events.
@@ -835,10 +789,7 @@ fn run_collected<C: RunCollector>(
     }
 
     while !completed && state.step < config.max_steps {
-        let attempted_step = state
-            .step
-            .checked_add(1)
-            .ok_or(RunError::StepOverflow { attempted: u64::MAX, max: config.max_steps })?;
+        let attempted_step = state.step + 1;
         if let Some(emit_event) = emit_event.as_mut() {
             emit_event(RunEvent::step_start(
                 run_id,
@@ -927,18 +878,9 @@ fn formula_run_error(name: String, error: ExprError) -> RunError {
 }
 
 fn apply_source_generation(compiled: &CompiledScenario, state: &mut EngineState) {
-    for (index, node) in compiled.nodes().iter().enumerate() {
-        if !matches!(node.behavior(), NodeBehavior::Source) {
-            continue;
-        }
-
-        let generation = canonicalize_float(node.initial_value());
-        if generation <= 0.0 || !generation.is_finite() {
-            continue;
-        }
-
-        let value = &mut state.node_values[index];
-        *value = canonicalize_float(*value + generation);
+    for (node, output) in compiled.generators() {
+        let value = &mut state.node_values[node.value()];
+        *value = canonicalize_float(*value + output);
     }
 }
 
@@ -1017,54 +959,48 @@ fn apply_edge_transfers(
     gates: &mut GateRuntimeState,
     timeline: &mut TimelineRuntimeState,
     step: u64,
-    transfer_collector: &mut impl RunCollector,
+    collector: &mut impl RunCollector,
 ) -> Result<(), RunError> {
     let routing = compiled.routing();
     phase.begin_step(routing, state);
     let TransferPhase { triggers, settled } = phase;
+    let mut transfer =
+        TransferContext { compiled, variables: runtime_variables, timeline, step, collector };
 
     loop {
         triggers.grew = false;
 
         for (controller, settled) in routing.controllers().iter().zip(settled.iter_mut()) {
-            let node_index = controller.node.value();
-            let node = compiled.node_at(node_index);
-            let mut node_acted = false;
+            let mut acted = false;
 
             for (group, settled) in controller.groups.iter().zip(settled.iter_mut()) {
                 if *settled == step
-                    || !controller_can_fire(node, state, node_index, &group.edges, triggers)
+                    || !controller_can_fire(controller, &group.edges, step, triggers)
                 {
                     continue;
                 }
                 *settled = step;
-
-                let mut transfer = TransferContext {
-                    compiled,
-                    variables: runtime_variables,
-                    timeline,
-                    step,
-                    collector: transfer_collector,
-                };
-                node_acted |= if group.routes_tokens {
-                    apply_gate_edge_group(&mut transfer, state, group, node_index, gates)?
+                acted |= if group.routes_tokens {
+                    apply_gate_edge_group(
+                        &mut transfer,
+                        state,
+                        group,
+                        controller.node.value(),
+                        gates,
+                    )?
                 } else {
                     apply_edge_group(&mut transfer, state, group)?
                 };
             }
 
-            let raises_outputs = match gate_behavior(node) {
-                GateBehavior::Mixed => node_acted,
-                GateBehavior::Trigger if controller.groups.is_empty() => {
-                    controller_can_fire(node, state, node_index, &[], triggers)
-                }
-                GateBehavior::Trigger => node_acted,
-                GateBehavior::None | GateBehavior::Sorting => false,
-            };
-            if raises_outputs {
-                if let Some(targets) = routing.trigger_outputs(controller.node) {
-                    triggers.raise(targets);
-                }
+            if !controller.is_trigger_source {
+                continue;
+            }
+            if controller.groups.is_empty() {
+                acted = controller_can_fire(controller, &[], step, triggers);
+            }
+            if let (true, Some(targets)) = (acted, routing.trigger_outputs(controller.node)) {
+                triggers.raise(targets);
             }
         }
 
@@ -1088,12 +1024,12 @@ struct TransferContext<'a, C> {
 impl<C: RunCollector> TransferContext<'_, C> {
     /// Returns what the source can give right now: delay and queue nodes only
     /// offer what they release this step.
-    fn available(&self, state: &EngineState, source: usize) -> f64 {
-        let available = self
-            .timeline
-            .transfer_available_for_source(state, source)
-            .unwrap_or(state.node_values[source]);
-        canonicalize_float(available.max(0.0))
+    fn available(&self, state: &EngineState, edge: &ResourceEdge) -> f64 {
+        let held = state.node_values[edge.source];
+        match edge.source_timeline {
+            Some(slot) => canonicalize_float(self.timeline.releasable(slot, held)),
+            None => canonicalize_float(held.max(0.0)),
+        }
     }
 
     /// Moves `transfer` along `edge`, clipped to what the target can still hold.
@@ -1119,8 +1055,12 @@ impl<C: RunCollector> TransferContext<'_, C> {
         let target = &mut state.node_values[edge.target];
         *target = canonicalize_float(*target + transfer);
 
-        self.timeline.record_release(edge.source, transfer);
-        self.timeline.record_arrival(edge.target, transfer, self.step);
+        if let Some(slot) = edge.source_timeline {
+            self.timeline.record_release(slot, transfer);
+        }
+        if let Some(slot) = edge.target_timeline {
+            self.timeline.record_arrival(slot, transfer, self.step);
+        }
 
         if self.collector.wants_transfer_records() {
             let node_ids = self.compiled.node_ids();
@@ -1158,7 +1098,7 @@ fn apply_any_edge_group<C: RunCollector>(
 ) -> Result<bool, RunError> {
     let mut acted = false;
     for edge in edges {
-        let available = context.available(state, edge.source);
+        let available = context.available(state, edge);
         let requested =
             transfer_request(context.compiled, state, edge, available, context.variables)?;
         let transfer = clamp_transfer_amount(edge.token_size, available, requested);
@@ -1190,7 +1130,7 @@ fn apply_all_edge_group<C: RunCollector>(
     let mut demands = SmallVec::<[SourceDemand; 4]>::new();
 
     for edge in edges {
-        let available = context.available(state, edge.source);
+        let available = context.available(state, edge);
         let requested =
             transfer_request(context.compiled, state, edge, available, context.variables)?;
         let transfer = quantize_requested_amount(edge.token_size, requested);
@@ -1340,18 +1280,9 @@ fn gate_weight_for_edge(
     runtime_variables: &[Option<f64>],
 ) -> Result<Option<(GateWeightKind, f64)>, RunError> {
     match &edge.transfer {
-        CompiledTransfer::Fixed { amount } => {
-            Ok(amount.is_finite().then_some((GateWeightKind::Ratio, canonicalize_float(*amount))))
-        }
-        CompiledTransfer::Fraction { numerator, denominator } => {
-            if *numerator == 0 {
-                return Ok(None);
-            }
-            let weight = *numerator as f64 / denominator.get() as f64 * 100.0;
-            Ok(weight
-                .is_finite()
-                .then_some((GateWeightKind::Percentage, canonicalize_float(weight))))
-        }
+        CompiledTransfer::Fixed { amount } => Ok(Some((GateWeightKind::Ratio, *amount))),
+        CompiledTransfer::Fraction { share } => Ok((*share > 0.0)
+            .then(|| (GateWeightKind::Percentage, canonicalize_float(*share * 100.0)))),
         CompiledTransfer::MetricScaled { node, factor } => {
             let weight = state.node_value(*node) * *factor;
             Ok(weight.is_finite().then_some((GateWeightKind::Chance, canonicalize_float(weight))))
@@ -1368,30 +1299,19 @@ fn gate_weight_for_edge(
 }
 
 fn controller_can_fire(
-    node: &CompiledNode,
-    state: &EngineState,
-    node_index: usize,
+    controller: &Controller,
     edges: &[ResourceEdge],
+    step: u64,
     triggers: &StepTriggers,
 ) -> bool {
-    match node_mode(node.behavior()).map_or(&TriggerMode::Automatic, |mode| &mode.trigger_mode) {
-        TriggerMode::Automatic => true,
-        TriggerMode::Interactive => false,
-        TriggerMode::Enabling => state.step == 0,
-        TriggerMode::Passive => {
-            triggers.nodes[node_index]
+    match controller.fires {
+        FireRule::EveryStep => true,
+        FireRule::FirstStep => step == 1,
+        FireRule::WhenTriggered => {
+            triggers.nodes[controller.node.value()]
                 || edges.iter().any(|edge| triggers.edges[edge.index.value()])
         }
-        TriggerMode::Custom(_) => true,
-    }
-}
-
-fn gate_behavior(node: &CompiledNode) -> GateBehavior {
-    match node.behavior() {
-        NodeBehavior::SortingGate(_) => GateBehavior::Sorting,
-        NodeBehavior::TriggerGate(_) => GateBehavior::Trigger,
-        NodeBehavior::MixedGate(_) => GateBehavior::Mixed,
-        _ => GateBehavior::None,
+        FireRule::Never => false,
     }
 }
 
@@ -1406,8 +1326,7 @@ fn apply_state_connections(
     }
     let mut next_step_node_deltas = vec![0.0; state.node_values.len()];
 
-    for edge in modifiers {
-        let CompiledEdge { source, target } = compiled.edge_at(*edge);
+    for (edge, CompiledEdge { source, target }) in modifiers {
         let (from_index, to_index) = (source.value(), target.value());
 
         let source_state = state.node_values[from_index];
@@ -1453,10 +1372,8 @@ fn transfer_request(
     runtime_variables: &[Option<f64>],
 ) -> Result<f64, RunError> {
     let requested = match &edge.transfer {
-        CompiledTransfer::Fixed { amount } => *amount,
-        CompiledTransfer::Fraction { numerator, denominator } => {
-            from_value * (*numerator as f64 / denominator.get() as f64)
-        }
+        CompiledTransfer::Fixed { amount } => return Ok(*amount),
+        CompiledTransfer::Fraction { share } => from_value * *share,
         CompiledTransfer::Remaining => from_value,
         CompiledTransfer::MetricScaled { node, factor } => state.node_value(*node) * *factor,
         CompiledTransfer::Expression => evaluate_formula(
@@ -1477,7 +1394,7 @@ fn transfer_request(
     Ok(canonicalize_float(requested))
 }
 
-fn clamp_transfer_amount(token_size: NonZeroU64, from_value: f64, requested: f64) -> f64 {
+fn clamp_transfer_amount(token_size: f64, from_value: f64, requested: f64) -> f64 {
     if !requested.is_finite() || requested <= 0.0 {
         return 0.0;
     }
@@ -1487,22 +1404,29 @@ fn clamp_transfer_amount(token_size: NonZeroU64, from_value: f64, requested: f64
         return 0.0;
     }
 
-    let bounded = requested.min(available);
+    // Neither side is NaN here, which `f64::min` would spend extra work on.
+    let bounded = if requested < available { requested } else { available };
     quantize_requested_amount(token_size, bounded)
 }
 
-fn quantize_requested_amount(token_size: NonZeroU64, requested: f64) -> f64 {
+/// Rounds a request down to whole tokens and returns the amount they carry.
+fn quantize_requested_amount(token_size: f64, requested: f64) -> f64 {
     if !requested.is_finite() || requested <= 0.0 {
         return 0.0;
     }
 
-    let token_size = token_size.get() as f64;
-    let transferable_tokens = (requested / token_size).floor();
-    if transferable_tokens <= 0.0 {
+    if token_size == 1.0 && is_small_whole(requested) {
+        return requested;
+    }
+
+    // Positive floor without a library call; larger values are already whole.
+    let tokens = requested / token_size;
+    let tokens = if tokens < FRACTION_LIMIT { tokens as i64 as f64 } else { tokens };
+    if tokens <= 0.0 {
         return 0.0;
     }
 
-    canonicalize_float(transferable_tokens * token_size)
+    canonicalize_float(tokens * token_size)
 }
 
 /// Everything one formula evaluation can read.
@@ -1711,11 +1635,15 @@ fn selected<T: Ord>(selection: &Selection<T>, value: &T) -> bool {
         || matches!(selection, Selection::Only(values) if values.contains(value))
 }
 
+/// Whether this is a whole number that survives scaling exactly, so rounding
+/// cannot change it. Token flow is almost entirely such numbers.
+fn is_small_whole(value: f64) -> bool {
+    value.abs() <= WHOLE_NUMBER_LIMIT && (value + WHOLE_SNAP) - WHOLE_SNAP == value
+}
+
 /// Rounds to six decimals, half away from zero, and normalizes `-0.0` to `0.0`.
-fn canonicalize_float(value: f64) -> f64 {
-    // Whole numbers in this range survive scaling exactly, so rounding cannot
-    // change them. Token flow is almost entirely whole numbers.
-    if value.abs() <= WHOLE_NUMBER_LIMIT && (value + WHOLE_SNAP) - WHOLE_SNAP == value {
+pub(crate) fn canonicalize_float(value: f64) -> f64 {
+    if is_small_whole(value) {
         return value + 0.0;
     }
     if !value.is_finite() {

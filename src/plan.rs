@@ -8,11 +8,12 @@
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 use crate::{
+    engine::canonicalize_float,
     expr::CompiledExpr,
     types::{
         ActionMode, ConnectionSpec, EdgeId, EndConditionSpec, MetricKey, NodeBehavior, NodeId,
         NodeModeConfig, ScenarioId, ScenarioSpec, StateConnectionRole, StateTarget, TransferSpec,
-        VariableRuntimeConfig,
+        TriggerMode, VariableRuntimeConfig,
     },
 };
 
@@ -24,8 +25,11 @@ struct ExecutionPlan {
     source_spec: ScenarioSpec,
     node_ids: Box<[NodeId]>,
     edge_ids: Box<[EdgeId]>,
-    nodes: Box<[CompiledNode]>,
-    edges: Box<[CompiledEdge]>,
+    /// Rounded starting value of every node.
+    initial_values: Box<[f64]>,
+    /// Source nodes that produce, with their rounded output per step.
+    generators: Box<[(NodeIndex, f64)]>,
+    timeline_nodes: Box<[TimelineNode]>,
     expressions: CompiledExpressions,
     routing: RoutingPlan,
     metrics: MetricPlan,
@@ -111,7 +115,32 @@ pub(crate) enum TriggerTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Controller {
     pub(crate) node: NodeIndex,
+    pub(crate) fires: FireRule,
+    /// Whether acting raises this node's trigger outputs.
+    pub(crate) is_trigger_source: bool,
     pub(crate) groups: Box<[ControlGroup]>,
+}
+
+/// When a controller may fire within a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FireRule {
+    EveryStep,
+    FirstStep,
+    WhenTriggered,
+    Never,
+}
+
+/// A delay or queue node, which releases what it holds over time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimelineNode {
+    pub(crate) node: NodeIndex,
+    pub(crate) kind: TimelineNodeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimelineNodeKind {
+    Delay { steps: u64 },
+    Queue { release_per_step: u64 },
 }
 
 /// Resource edges one controller fires together, in edge order.
@@ -130,7 +159,10 @@ pub(crate) struct ResourceEdge {
     pub(crate) index: EdgeIndex,
     pub(crate) source: usize,
     pub(crate) target: usize,
-    pub(crate) token_size: NonZeroU64,
+    /// Positions among the timeline nodes when an end is a delay or queue.
+    pub(crate) source_timeline: Option<usize>,
+    pub(crate) target_timeline: Option<usize>,
+    pub(crate) token_size: f64,
     pub(crate) target_capacity: Option<u64>,
     pub(crate) transfer: CompiledTransfer,
 }
@@ -141,7 +173,7 @@ pub(crate) struct RoutingPlan {
     /// Acting nodes in node-index order; every other node is a transfer no-op.
     controllers: Box<[Controller]>,
     /// Enabled modifier edges that write their target node, in edge order.
-    node_modifiers: Box<[EdgeIndex]>,
+    node_modifiers: Box<[(EdgeIndex, CompiledEdge)]>,
     passive_state_triggers: Box<[(NodeIndex, Box<[TriggerTarget]>)]>,
     trigger_outputs_by_source: BTreeMap<NodeIndex, Box<[TriggerTarget]>>,
 }
@@ -154,12 +186,6 @@ pub(crate) struct MetricPlan {
     tracked_nodes: Box<[NodeIndex]>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CompiledNode {
-    behavior: NodeBehavior,
-    initial_value: f64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CompiledEdge {
     pub(crate) source: NodeIndex,
@@ -168,14 +194,23 @@ pub(crate) struct CompiledEdge {
 
 /// Transfer projection used by the engine after checked compilation.
 ///
-/// Resource fractions carry a non-zero denominator, so execution never needs
-/// to repair an invalid DTO value or branch around division by zero.
+/// Constants are resolved here, so execution never repairs an invalid DTO value,
+/// branches around division by zero or rounds the same amount twice.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CompiledTransfer {
-    Fixed { amount: f64 },
-    Fraction { numerator: u64, denominator: NonZeroU64 },
+    /// Amount rounded like every value a run stores.
+    Fixed {
+        amount: f64,
+    },
+    /// Numerator over denominator.
+    Fraction {
+        share: f64,
+    },
     Remaining,
-    MetricScaled { node: NodeIndex, factor: f64 },
+    MetricScaled {
+        node: NodeIndex,
+        factor: f64,
+    },
     Expression,
 }
 
@@ -207,11 +242,11 @@ impl CompiledScenario {
     }
 
     pub fn node_count(&self) -> usize {
-        self.0.nodes.len()
+        self.0.node_ids.len()
     }
 
     pub fn edge_count(&self) -> usize {
-        self.0.edges.len()
+        self.0.edge_ids.len()
     }
 
     /// Lays out a scenario whose graph passed every check.
@@ -221,21 +256,40 @@ impl CompiledScenario {
     ) -> Self {
         let node_ids = source_spec.nodes.keys().cloned().collect::<Box<[_]>>();
         let edge_ids = source_spec.edges.keys().cloned().collect::<Box<[_]>>();
-        let nodes = graph
-            .behaviors
-            .into_iter()
-            .zip(source_spec.nodes.values())
-            .map(|(behavior, node)| CompiledNode { behavior, initial_value: node.initial_value })
+        let initial_values = source_spec
+            .nodes
+            .values()
+            .map(|node| canonicalize_float(node.initial_value))
             .collect::<Box<[_]>>();
-        let edges = graph.edges.into_boxed_slice();
-        let routing = RoutingPlan::from_checked(
-            &source_spec,
-            &node_ids,
-            &edge_ids,
-            &nodes,
-            &edges,
-            &graph.connections,
-        );
+        let generators = graph
+            .behaviors
+            .iter()
+            .zip(&initial_values)
+            .enumerate()
+            .filter(|(_, (behavior, output))| {
+                matches!(behavior, NodeBehavior::Source) && **output > 0.0 && output.is_finite()
+            })
+            .map(|(node, (_, output))| (NodeIndex(node), *output))
+            .collect();
+        let timeline_nodes = graph
+            .behaviors
+            .iter()
+            .enumerate()
+            .filter_map(|(node, behavior)| {
+                let kind = match behavior {
+                    NodeBehavior::Delay(config) => {
+                        TimelineNodeKind::Delay { steps: config.delay_steps().get() }
+                    }
+                    NodeBehavior::Queue(config) => TimelineNodeKind::Queue {
+                        release_per_step: config.release_per_step().get(),
+                    },
+                    _ => return None,
+                };
+                Some(TimelineNode { node: NodeIndex(node), kind })
+            })
+            .collect::<Box<[_]>>();
+        let routing =
+            RoutingPlan::from_checked(&source_spec, &node_ids, &edge_ids, &timeline_nodes, &graph);
         let metrics = MetricPlan::from_spec(&source_spec, &node_ids);
         let end_conditions = source_spec
             .end_conditions
@@ -246,8 +300,9 @@ impl CompiledScenario {
             source_spec,
             node_ids,
             edge_ids,
-            nodes,
-            edges,
+            initial_values,
+            generators,
+            timeline_nodes,
             expressions: graph.expressions,
             routing,
             metrics,
@@ -255,16 +310,16 @@ impl CompiledScenario {
         }))
     }
 
-    pub(crate) fn node_at(&self, index: usize) -> &CompiledNode {
-        &self.0.nodes[index]
+    pub(crate) fn initial_values(&self) -> &[f64] {
+        &self.0.initial_values
     }
 
-    pub(crate) fn nodes(&self) -> &[CompiledNode] {
-        &self.0.nodes
+    pub(crate) fn generators(&self) -> &[(NodeIndex, f64)] {
+        &self.0.generators
     }
 
-    pub(crate) fn edge_at(&self, index: EdgeIndex) -> CompiledEdge {
-        self.0.edges[index.value()]
+    pub(crate) fn timeline_nodes(&self) -> &[TimelineNode] {
+        &self.0.timeline_nodes
     }
 
     pub(crate) fn node_index(&self, id: &NodeId) -> Option<usize> {
@@ -304,16 +359,6 @@ impl CompiledScenario {
     }
 }
 
-impl CompiledNode {
-    pub(crate) fn behavior(&self) -> &NodeBehavior {
-        &self.behavior
-    }
-
-    pub(crate) fn initial_value(&self) -> f64 {
-        self.initial_value
-    }
-}
-
 impl NodeIndex {
     pub(crate) fn new(value: usize) -> Self {
         Self(value)
@@ -348,12 +393,10 @@ impl CompiledTransfer {
     /// Projects a transfer that passed every graph check.
     fn from_checked(transfer: &TransferSpec, node_ids: &[NodeId]) -> Self {
         match transfer {
-            TransferSpec::Fixed { amount } => Self::Fixed { amount: *amount },
-            TransferSpec::Fraction { numerator, denominator } => Self::Fraction {
-                numerator: *numerator,
-                denominator: NonZeroU64::new(*denominator)
-                    .expect("checked fractions have a non-zero denominator"),
-            },
+            TransferSpec::Fixed { amount } => Self::Fixed { amount: canonicalize_float(*amount) },
+            TransferSpec::Fraction { numerator, denominator } => {
+                Self::Fraction { share: *numerator as f64 / *denominator as f64 }
+            }
             TransferSpec::Remaining => Self::Remaining,
             TransferSpec::MetricScaled { metric, factor } => {
                 Self::MetricScaled { node: checked_metric_node(node_ids, metric), factor: *factor }
@@ -464,15 +507,17 @@ impl<V> CompiledExpressions<V> {
 }
 
 impl RoutingPlan {
-    /// Builds routing from slices that follow the node and edge order of `spec`.
     fn from_checked(
         spec: &ScenarioSpec,
         node_ids: &[NodeId],
         edge_ids: &[EdgeId],
-        nodes: &[CompiledNode],
-        edges: &[CompiledEdge],
-        connections: &[ConnectionSpec],
+        timeline_nodes: &[TimelineNode],
+        graph: &CheckedGraph<FormulaInput>,
     ) -> Self {
+        let nodes = &graph.behaviors;
+        let timeline = |node: NodeIndex| {
+            timeline_nodes.binary_search_by_key(&node, |timeline_node| timeline_node.node).ok()
+        };
         // One bucket per control mode, in `TransferControl` order.
         let mut groups = vec![<[Vec<ResourceEdge>; 4]>::default(); nodes.len()];
         let mut node_modifiers = Vec::new();
@@ -480,7 +525,7 @@ impl RoutingPlan {
         let mut trigger_outputs_by_source = BTreeMap::<NodeIndex, Vec<TriggerTarget>>::new();
 
         for (index, ((spec_edge, edge), connection)) in
-            spec.edges.values().zip(edges).zip(connections).enumerate()
+            spec.edges.values().zip(&graph.edges).zip(&graph.connections).enumerate()
         {
             if !spec_edge.enabled {
                 continue;
@@ -502,7 +547,9 @@ impl RoutingPlan {
                         index,
                         source: source.0,
                         target: target.0,
-                        token_size: resource.token_size(),
+                        source_timeline: timeline(source),
+                        target_timeline: timeline(target),
+                        token_size: resource.token_size().get() as f64,
                         target_capacity: node_capacity(&nodes[target.0]),
                         transfer: CompiledTransfer::from_checked(&spec_edge.transfer, node_ids),
                     });
@@ -513,17 +560,15 @@ impl RoutingPlan {
             if matches!(state.role(), StateConnectionRole::Modifier)
                 && matches!(state.target(), StateTarget::Node)
             {
-                node_modifiers.push(index);
+                node_modifiers.push((index, *edge));
             }
             if !matches!(state.role(), StateConnectionRole::Trigger) {
                 continue;
             }
             let targets = trigger_targets(state.target(), target, edge_ids);
             trigger_outputs_by_source.entry(source).or_default().extend(targets.iter().copied());
-            if !matches!(
-                nodes[source.0].behavior(),
-                NodeBehavior::TriggerGate(_) | NodeBehavior::MixedGate(_)
-            ) {
+            if !matches!(nodes[source.0], NodeBehavior::TriggerGate(_) | NodeBehavior::MixedGate(_))
+            {
                 passive_state_triggers.push((source, targets.into_boxed_slice()));
             }
         }
@@ -532,11 +577,16 @@ impl RoutingPlan {
             .into_iter()
             .enumerate()
             .filter(|(node, groups)| {
-                matches!(nodes[*node].behavior(), NodeBehavior::TriggerGate(_))
+                matches!(nodes[*node], NodeBehavior::TriggerGate(_))
                     || groups.iter().any(|edges| !edges.is_empty())
             })
             .map(|(node, groups)| Controller {
                 node: NodeIndex(node),
+                fires: fire_rule(&nodes[node]),
+                is_trigger_source: matches!(
+                    nodes[node],
+                    NodeBehavior::TriggerGate(_) | NodeBehavior::MixedGate(_)
+                ),
                 groups: TransferControl::ALL
                     .into_iter()
                     .zip(groups)
@@ -564,7 +614,7 @@ impl RoutingPlan {
         &self.controllers
     }
 
-    pub(crate) fn node_modifiers(&self) -> &[EdgeIndex] {
+    pub(crate) fn node_modifiers(&self) -> &[(EdgeIndex, CompiledEdge)] {
         &self.node_modifiers
     }
 
@@ -594,8 +644,8 @@ impl MetricPlan {
     }
 }
 
-fn control_mode(node: &CompiledNode) -> TransferControl {
-    match node_mode(node.behavior()).map(|mode| &mode.action_mode) {
+fn control_mode(node: &NodeBehavior) -> TransferControl {
+    match node_mode(node).map(|mode| &mode.action_mode) {
         Some(ActionMode::PullAny) => TransferControl::PullAny,
         Some(ActionMode::PullAll) => TransferControl::PullAll,
         Some(ActionMode::PushAll) => TransferControl::PushAll,
@@ -603,12 +653,21 @@ fn control_mode(node: &CompiledNode) -> TransferControl {
     }
 }
 
+fn fire_rule(node: &NodeBehavior) -> FireRule {
+    match node_mode(node).map(|mode| &mode.trigger_mode) {
+        Some(TriggerMode::Interactive) => FireRule::Never,
+        Some(TriggerMode::Enabling) => FireRule::FirstStep,
+        Some(TriggerMode::Passive) => FireRule::WhenTriggered,
+        Some(TriggerMode::Automatic | TriggerMode::Custom(_)) | None => FireRule::EveryStep,
+    }
+}
+
 /// Returns the configured capacity of a capacity-bounded target node. Both Pool
 /// and Queue nodes treat `capacity` as a hard upper bound on the value they store
 /// (validation rejects an over-capacity initial value for each), so both are
 /// enforced at runtime. Other node kinds have no stored-value capacity.
-fn node_capacity(node: &CompiledNode) -> Option<u64> {
-    match node.behavior() {
+fn node_capacity(node: &NodeBehavior) -> Option<u64> {
+    match node {
         NodeBehavior::Pool(config) => config.capacity(),
         NodeBehavior::Queue(config) => config.capacity().map(NonZeroU64::get),
         _ => None,
@@ -616,17 +675,17 @@ fn node_capacity(node: &CompiledNode) -> Option<u64> {
 }
 
 fn routes_tokens(
-    node: &CompiledNode,
+    node: &NodeBehavior,
     node_index: usize,
     control: TransferControl,
     edges: &[ResourceEdge],
 ) -> bool {
     matches!(control, TransferControl::PushAny | TransferControl::PushAll)
-        && matches!(node.behavior(), NodeBehavior::SortingGate(_) | NodeBehavior::MixedGate(_))
-        && edges.iter().all(|edge| edge.source == node_index && edge.token_size.get() == 1)
+        && matches!(node, NodeBehavior::SortingGate(_) | NodeBehavior::MixedGate(_))
+        && edges.iter().all(|edge| edge.source == node_index && edge.token_size == 1.0)
 }
 
-pub(crate) fn node_mode(behavior: &NodeBehavior) -> Option<&NodeModeConfig> {
+fn node_mode(behavior: &NodeBehavior) -> Option<&NodeModeConfig> {
     match behavior {
         NodeBehavior::Pool(config) => Some(config.mode()),
         NodeBehavior::Drain(config) => Some(config.mode()),
