@@ -4,9 +4,9 @@
 //! artifact keys stay printable and non-blank. Fixture constructors panic on
 //! invalid input so tests can use stable string literals without bubbling errors.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -20,10 +20,18 @@ pub enum IdentifierError {
 
 macro_rules! define_identifier {
     ($name:ident, $kind:literal) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-        #[serde(transparent)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[doc = concat!("Validated ", $kind, " wrapper used in persisted/session-facing APIs.")]
-        pub struct $name(String);
+        ///
+        /// Clones share one allocation: runs copy identifiers into every snapshot,
+        /// transfer record and event.
+        pub struct $name(Arc<str>);
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -38,14 +46,17 @@ macro_rules! define_identifier {
         impl $name {
             #[doc = concat!("Creates a validated ", $kind, ".")]
             pub fn new(value: impl Into<String>) -> Result<Self, IdentifierError> {
-                let value = value.into();
+                Self::validated(&value.into())
+            }
+
+            fn validated(value: &str) -> Result<Self, IdentifierError> {
                 if value.trim().is_empty() {
                     return Err(IdentifierError::Empty { kind: $kind });
                 }
                 if value.chars().any(char::is_control) {
                     return Err(IdentifierError::ContainsControl { kind: $kind });
                 }
-                Ok(Self(value))
+                Ok(Self(value.into()))
             }
 
             #[doc = concat!("Creates a fixture ", $kind, " and panics if invalid.")]
@@ -55,7 +66,7 @@ macro_rules! define_identifier {
 
             #[doc = concat!("Returns the ", $kind, " as `&str`.")]
             pub fn as_str(&self) -> &str {
-                self.0.as_str()
+                &self.0
             }
         }
 
@@ -75,7 +86,7 @@ macro_rules! define_identifier {
             type Error = IdentifierError;
 
             fn try_from(value: &str) -> Result<Self, Self::Error> {
-                Self::new(value)
+                Self::validated(value)
             }
         }
 
@@ -89,7 +100,7 @@ macro_rules! define_identifier {
 
         impl From<$name> for String {
             fn from(value: $name) -> Self {
-                value.0
+                value.as_str().to_owned()
             }
         }
     };
