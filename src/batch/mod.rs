@@ -55,9 +55,17 @@ pub(crate) fn run_batch(
         ExecutionMode::SingleThread => {
             let mut workspace = Workspace::new(compiled);
             let mut buffer = SampledRows::default();
+            let mut last = (false, 0);
             for run_index in 0..config.runs {
-                let sample =
-                    execute_run(compiled, config, run_index, &metrics, &mut workspace, buffer)?;
+                // A run that drew no random number repeats exactly under any seed.
+                let sample = if run_index > 0 && !workspace.drew_random {
+                    let (completed, steps_executed) = last;
+                    let seed = derive_run_seed(config.base_seed, run_index);
+                    BatchSample { seed, completed, steps_executed, rows: buffer }
+                } else {
+                    execute_run(compiled, config, run_index, &metrics, &mut workspace, buffer)?
+                };
+                last = (sample.completed, sample.steps_executed);
                 buffer = add(sample);
             }
         }

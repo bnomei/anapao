@@ -67,6 +67,8 @@ pub(crate) struct Workspace {
     variables: Vec<Option<f64>>,
     /// What state connections add to each node at the end of a step.
     deltas: Vec<f64>,
+    /// Whether the last run touched a random stream. If not, its seed had no effect.
+    pub(crate) drew_random: bool,
 }
 
 impl Workspace {
@@ -81,6 +83,7 @@ impl Workspace {
                 [] => Vec::new(),
                 _ => vec![0.0; node_count],
             },
+            drew_random: false,
         }
     }
 
@@ -418,7 +421,7 @@ impl VariableRuntimeState<'_> {
 
     fn refresh_all(&mut self) {
         for (slot, source) in self.values.iter_mut().zip(self.config.sources.values()) {
-            if let Some(value) = sample_variable_source(source, self.rng.get()) {
+            if let Some(value) = sample_variable_source(source, &mut self.rng) {
                 *slot = Some(canonicalize_float(value));
             }
         }
@@ -776,14 +779,14 @@ impl TimelineRuntimeState {
     }
 }
 
-fn sample_variable_source(source: &VariableSourceSpec, rng: &mut BaseRng) -> Option<f64> {
+fn sample_variable_source(source: &VariableSourceSpec, rng: &mut LazyRng) -> Option<f64> {
     match source {
         VariableSourceSpec::Constant { value } => value.is_finite().then_some(*value),
         VariableSourceSpec::RandomInterval { min, max } => {
-            sample_closed_interval(*min, *max, rng).ok()
+            sample_closed_interval(*min, *max, rng.get()).ok()
         }
-        VariableSourceSpec::RandomList { values } => sample_from_list(values, rng).ok(),
-        VariableSourceSpec::RandomMatrix { values } => sample_from_matrix(values, rng).ok(),
+        VariableSourceSpec::RandomList { values } => sample_from_list(values, rng.get()).ok(),
+        VariableSourceSpec::RandomMatrix { values } => sample_from_matrix(values, rng.get()).ok(),
     }
 }
 
@@ -877,7 +880,7 @@ fn run_collected<C: RunCollector>(
     mut emit_event: Option<EmitEvent<'_>>,
 ) -> Result<C::Output, RunError> {
     workspace.reset(compiled);
-    let Workspace { state, transfer_phase, timeline, variables, deltas } = workspace;
+    let Workspace { state, transfer_phase, timeline, variables, deltas, drew_random } = workspace;
     let mut variables = VariableRuntimeState {
         config: compiled.variables(),
         values: variables,
@@ -970,6 +973,7 @@ fn run_collected<C: RunCollector>(
         collector.capture_step(compiled, state, variables.values, true);
     }
 
+    *drew_random = variables.rng.rng.is_some() || gates.rng.rng.is_some();
     Ok(collector.finish(compiled, state, completed))
 }
 
