@@ -282,6 +282,9 @@ impl ScenarioNode {
     pub fn behavior(&self) -> &NodeBehavior {
         &self.behavior
     }
+    pub(crate) fn into_behavior(self) -> NodeBehavior {
+        self.behavior
+    }
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
     }
@@ -841,7 +844,6 @@ pub struct Scenario {
     source: ScenarioSpec,
     nodes: BTreeMap<NodeId, ScenarioNode>,
     edges: BTreeMap<EdgeId, ScenarioEdge>,
-    #[allow(dead_code, reason = "moved into the opaque compiled plan by the checked compile path")]
     pub(crate) expressions: ValidatedExpressions,
 }
 impl Scenario {
@@ -864,6 +866,18 @@ impl Scenario {
         expressions: ValidatedExpressions,
     ) -> Self {
         Self { source, nodes, edges, expressions }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        ScenarioSpec,
+        BTreeMap<NodeId, ScenarioNode>,
+        BTreeMap<EdgeId, ScenarioEdge>,
+        ValidatedExpressions,
+    ) {
+        (self.source, self.nodes, self.edges, self.expressions)
     }
 }
 impl From<&Scenario> for ScenarioSpec {

@@ -11,8 +11,8 @@ use crate::{
     expr::CompiledExpr,
     types::{
         ActionMode, ConnectionSpec, EdgeId, EndConditionSpec, MetricKey, NodeBehavior, NodeId,
-        NodeModeConfig, ResourceConnection, ScenarioEdge, ScenarioId, ScenarioNode, ScenarioSpec,
-        StateConnectionRole, StateTarget, VariableRuntimeConfig,
+        NodeModeConfig, ScenarioEdge, ScenarioId, ScenarioNode, ScenarioSpec, StateConnectionRole,
+        StateTarget, VariableRuntimeConfig,
     },
 };
 
@@ -26,8 +26,6 @@ struct ExecutionPlan {
     edge_ids: Box<[EdgeId]>,
     nodes: Box<[CompiledNode]>,
     edges: Box<[CompiledEdge]>,
-    node_index_by_id: BTreeMap<NodeId, NodeIndex>,
-    edge_index_by_id: BTreeMap<EdgeId, EdgeIndex>,
     expressions: CompiledExpressions,
     routing: RoutingPlan,
     metrics: MetricPlan,
@@ -35,16 +33,12 @@ struct ExecutionPlan {
     end_conditions: Box<[EndCondition]>,
 }
 
+/// Node and edge projections, each in ID order so an ID's position is its index.
 pub(crate) struct PlanProjections {
-    node_ids: Box<[NodeId]>,
-    edge_ids: Box<[EdgeId]>,
-    nodes: Box<[CompiledNode]>,
-    edges: Box<[CompiledEdge]>,
-}
-
-pub(crate) struct PlanIndexes {
-    node_index_by_id: BTreeMap<NodeId, NodeIndex>,
-    edge_index_by_id: BTreeMap<EdgeId, EdgeIndex>,
+    pub(crate) node_ids: Vec<NodeId>,
+    pub(crate) edge_ids: Vec<EdgeId>,
+    pub(crate) nodes: Vec<CompiledNode>,
+    pub(crate) edges: Vec<CompiledEdge>,
 }
 
 /// Expression ASTs retained in edge-index order by successful compilation.
@@ -103,6 +97,10 @@ pub(crate) enum TransferControl {
     PushAll,
 }
 
+impl TransferControl {
+    const ALL: [Self; 4] = [Self::PullAny, Self::PullAll, Self::PushAny, Self::PushAll];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TriggerTarget {
     Node(NodeIndex),
@@ -114,7 +112,28 @@ pub(crate) enum TriggerTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Controller {
     pub(crate) node: NodeIndex,
-    pub(crate) groups: Box<[(TransferControl, Box<[EdgeIndex]>)]>,
+    pub(crate) groups: Box<[ControlGroup]>,
+}
+
+/// Resource edges one controller fires together, in edge order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ControlGroup {
+    pub(crate) control: TransferControl,
+    /// Whether a gate deals this group out token by token.
+    pub(crate) routes_tokens: bool,
+    pub(crate) edges: Box<[ResourceEdge]>,
+}
+
+/// Everything a transfer reads about its edge, kept together because every step
+/// walks these. The source and target nodes always differ in a checked graph.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResourceEdge {
+    pub(crate) index: EdgeIndex,
+    pub(crate) source: usize,
+    pub(crate) target: usize,
+    pub(crate) token_size: NonZeroU64,
+    pub(crate) target_capacity: Option<u64>,
+    pub(crate) transfer: CompiledTransfer,
 }
 
 /// Resolved routing data used unchanged by every run.
@@ -138,20 +157,14 @@ pub(crate) struct MetricPlan {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CompiledNode {
-    id: NodeId,
     behavior: NodeBehavior,
     initial_value: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CompiledEdge {
-    id: EdgeId,
-    from: NodeId,
-    to: NodeId,
-    transfer: Option<CompiledTransfer>,
-    connection: ConnectionSpec,
-    from_index: NodeIndex,
-    to_index: NodeIndex,
+    pub(crate) source: NodeIndex,
+    pub(crate) target: NodeIndex,
 }
 
 /// Transfer projection used by the engine after checked compilation.
@@ -205,7 +218,6 @@ impl CompiledScenario {
     pub(crate) fn from_validated(
         source_spec: ScenarioSpec,
         projections: PlanProjections,
-        indexes: PlanIndexes,
         expressions: CompiledExpressions,
         routing: RoutingPlan,
         metrics: MetricPlan,
@@ -218,12 +230,10 @@ impl CompiledScenario {
             .collect();
         Self(Arc::new(ExecutionPlan {
             source_spec,
-            node_ids: projections.node_ids,
-            edge_ids: projections.edge_ids,
-            nodes: projections.nodes,
-            edges: projections.edges,
-            node_index_by_id: indexes.node_index_by_id,
-            edge_index_by_id: indexes.edge_index_by_id,
+            node_ids: projections.node_ids.into_boxed_slice(),
+            edge_ids: projections.edge_ids.into_boxed_slice(),
+            nodes: projections.nodes.into_boxed_slice(),
+            edges: projections.edges.into_boxed_slice(),
             expressions,
             routing,
             metrics,
@@ -236,24 +246,20 @@ impl CompiledScenario {
         &self.0.nodes[index]
     }
 
-    pub(crate) fn nodes(&self) -> impl Iterator<Item = (&NodeId, &CompiledNode)> {
-        self.0.nodes.iter().map(|node| (&node.id, node))
+    pub(crate) fn nodes(&self) -> &[CompiledNode] {
+        &self.0.nodes
     }
 
-    pub(crate) fn edge_at(&self, index: EdgeIndex) -> &CompiledEdge {
-        &self.0.edges[index.value()]
-    }
-
-    pub(crate) fn node_id_at_index(&self, index: NodeIndex) -> &NodeId {
-        &self.0.nodes[index.value()].id
+    pub(crate) fn edge_at(&self, index: EdgeIndex) -> CompiledEdge {
+        self.0.edges[index.value()]
     }
 
     pub(crate) fn node_index(&self, id: &NodeId) -> Option<usize> {
-        self.0.node_index_by_id.get(id).map(|index| index.0)
+        self.0.node_ids.binary_search(id).ok()
     }
 
     pub(crate) fn edge_index(&self, id: &EdgeId) -> Option<usize> {
-        self.0.edge_index_by_id.get(id).map(|index| index.0)
+        self.0.edge_ids.binary_search(id).ok()
     }
 
     pub(crate) fn metric_node_index(&self, metric: &MetricKey) -> Option<usize> {
@@ -286,8 +292,9 @@ impl CompiledScenario {
 }
 
 impl CompiledNode {
-    pub(crate) fn new(id: NodeId, node: &ScenarioNode) -> Self {
-        Self { id, behavior: node.behavior().clone(), initial_value: node.initial_value() }
+    pub(crate) fn new(node: ScenarioNode) -> Self {
+        let initial_value = node.initial_value();
+        Self { behavior: node.into_behavior(), initial_value }
     }
 
     pub(crate) fn behavior(&self) -> &NodeBehavior {
@@ -296,26 +303,6 @@ impl CompiledNode {
 
     pub(crate) fn initial_value(&self) -> f64 {
         self.initial_value
-    }
-}
-
-impl PlanProjections {
-    pub(crate) fn new(
-        node_ids: Box<[NodeId]>,
-        edge_ids: Box<[EdgeId]>,
-        nodes: Box<[CompiledNode]>,
-        edges: Box<[CompiledEdge]>,
-    ) -> Self {
-        Self { node_ids, edge_ids, nodes, edges }
-    }
-}
-
-impl PlanIndexes {
-    pub(crate) fn new(
-        node_index_by_id: BTreeMap<NodeId, NodeIndex>,
-        edge_index_by_id: BTreeMap<EdgeId, EdgeIndex>,
-    ) -> Self {
-        Self { node_index_by_id, edge_index_by_id }
     }
 }
 
@@ -346,6 +333,16 @@ fn node_position(node_ids: &[NodeId], name: &str) -> Option<usize> {
 /// Resolves a metric that checked compilation already matched to a node.
 pub(crate) fn checked_metric_node(node_ids: &[NodeId], metric: &MetricKey) -> NodeIndex {
     node_position(node_ids, metric.as_str()).map(NodeIndex).expect("checked metrics name a node")
+}
+
+impl CompiledEdge {
+    /// Resolves endpoints that checked compilation already matched to nodes.
+    pub(crate) fn resolve(edge: &ScenarioEdge, node_ids: &[NodeId]) -> Self {
+        let node = |id: &NodeId| {
+            node_ids.binary_search(id).map(NodeIndex).expect("checked edges join known nodes")
+        };
+        Self { source: node(edge.from()), target: node(edge.to()) }
+    }
 }
 
 impl EndCondition {
@@ -432,73 +429,96 @@ impl CompiledExpressions {
 }
 
 impl RoutingPlan {
+    /// Builds routing from slices that share one node order and one edge order.
+    /// `transfers` holds a projection for every resource edge.
     pub(crate) fn from_checked(
-        nodes: &BTreeMap<NodeId, ScenarioNode>,
-        edges: &BTreeMap<EdgeId, ScenarioEdge>,
-        node_index_by_id: &BTreeMap<NodeId, NodeIndex>,
-        edge_index_by_id: &BTreeMap<EdgeId, EdgeIndex>,
+        nodes: &[CompiledNode],
+        edge_ids: &[EdgeId],
+        checked_edges: &[ScenarioEdge],
+        edges: &[CompiledEdge],
+        transfers: Vec<Option<CompiledTransfer>>,
     ) -> Self {
-        let mut groups_by_controller =
-            BTreeMap::<NodeIndex, BTreeMap<TransferControl, Vec<EdgeIndex>>>::new();
-        for (node_id, node) in nodes {
-            if matches!(node.behavior(), NodeBehavior::TriggerGate(_)) {
-                groups_by_controller.entry(node_index_by_id[node_id]).or_default();
-            }
-        }
+        // One bucket per control mode, in `TransferControl` order.
+        let mut groups = vec![<[Vec<ResourceEdge>; 4]>::default(); nodes.len()];
         let mut node_modifiers = Vec::new();
         let mut passive_state_triggers = Vec::new();
         let mut trigger_outputs_by_source = BTreeMap::<NodeIndex, Vec<TriggerTarget>>::new();
 
-        for (edge_id, edge) in edges {
-            if !edge.enabled() {
+        for (index, ((checked, edge), transfer)) in
+            checked_edges.iter().zip(edges).zip(transfers).enumerate()
+        {
+            if !checked.enabled() {
                 continue;
             }
-            let edge_index = edge_index_by_id[edge_id];
-            let source = node_index_by_id[edge.from()];
-            let target = node_index_by_id[edge.to()];
-            if matches!(edge.connection(), ConnectionSpec::Resource(_)) {
-                let target_action = normalized_action_mode(action_mode_for_node(nodes, edge.to()));
-                let (controller, control) = match target_action {
-                    TransferControl::PullAny | TransferControl::PullAll => (target, target_action),
-                    TransferControl::PushAny | TransferControl::PushAll => {
-                        (source, normalized_action_mode(action_mode_for_node(nodes, edge.from())))
-                    }
-                };
-                groups_by_controller
-                    .entry(controller)
-                    .or_default()
-                    .entry(control)
-                    .or_default()
-                    .push(edge_index);
-            }
-            let ConnectionSpec::State(state) = edge.connection() else {
-                continue;
+            let index = EdgeIndex::new(index);
+            let CompiledEdge { source, target } = *edge;
+            let state = match (checked.connection(), transfer) {
+                (ConnectionSpec::Resource(resource), Some(transfer)) => {
+                    let target_control = control_mode(&nodes[target.0]);
+                    let (controller, control) = match target_control {
+                        TransferControl::PullAny | TransferControl::PullAll => {
+                            (target, target_control)
+                        }
+                        TransferControl::PushAny | TransferControl::PushAll => {
+                            (source, control_mode(&nodes[source.0]))
+                        }
+                    };
+                    groups[controller.0][control as usize].push(ResourceEdge {
+                        index,
+                        source: source.0,
+                        target: target.0,
+                        token_size: resource.token_size(),
+                        target_capacity: node_capacity(&nodes[target.0]),
+                        transfer,
+                    });
+                    continue;
+                }
+                (ConnectionSpec::State(state), _) => state,
+                (ConnectionSpec::Resource(_), None) => {
+                    unreachable!("every resource edge has a transfer projection")
+                }
             };
             if matches!(state.role(), StateConnectionRole::Modifier)
                 && matches!(state.target(), StateTarget::Node)
             {
-                node_modifiers.push(edge_index);
+                node_modifiers.push(index);
             }
             if !matches!(state.role(), StateConnectionRole::Trigger) {
                 continue;
             }
-            let targets = trigger_targets(state.target(), target, edge_index_by_id);
+            let targets = trigger_targets(state.target(), target, edge_ids);
             trigger_outputs_by_source.entry(source).or_default().extend(targets.iter().copied());
-            if !is_trigger_gate(nodes, edge.from()) {
+            if !matches!(
+                nodes[source.0].behavior(),
+                NodeBehavior::TriggerGate(_) | NodeBehavior::MixedGate(_)
+            ) {
                 passive_state_triggers.push((source, targets.into_boxed_slice()));
             }
         }
+
+        let controllers = groups
+            .into_iter()
+            .enumerate()
+            .filter(|(node, groups)| {
+                matches!(nodes[*node].behavior(), NodeBehavior::TriggerGate(_))
+                    || groups.iter().any(|edges| !edges.is_empty())
+            })
+            .map(|(node, groups)| Controller {
+                node: NodeIndex(node),
+                groups: TransferControl::ALL
+                    .into_iter()
+                    .zip(groups)
+                    .filter(|(_, edges)| !edges.is_empty())
+                    .map(|(control, edges)| ControlGroup {
+                        control,
+                        routes_tokens: routes_tokens(&nodes[node], node, control, &edges),
+                        edges: edges.into_boxed_slice(),
+                    })
+                    .collect(),
+            })
+            .collect();
         Self {
-            controllers: groups_by_controller
-                .into_iter()
-                .map(|(node, groups)| Controller {
-                    node,
-                    groups: groups
-                        .into_iter()
-                        .map(|(control, edges)| (control, edges.into_boxed_slice()))
-                        .collect(),
-                })
-                .collect(),
+            controllers,
             node_modifiers: node_modifiers.into_boxed_slice(),
             passive_state_triggers: passive_state_triggers.into_boxed_slice(),
             trigger_outputs_by_source: trigger_outputs_by_source
@@ -542,13 +562,39 @@ impl MetricPlan {
     }
 }
 
-fn action_mode_for_node(nodes: &BTreeMap<NodeId, ScenarioNode>, node_id: &NodeId) -> ActionMode {
-    node_mode(nodes[node_id].behavior())
-        .map(|mode| mode.action_mode.clone())
-        .unwrap_or(ActionMode::PushAny)
+fn control_mode(node: &CompiledNode) -> TransferControl {
+    match node_mode(node.behavior()).map(|mode| &mode.action_mode) {
+        Some(ActionMode::PullAny) => TransferControl::PullAny,
+        Some(ActionMode::PullAll) => TransferControl::PullAll,
+        Some(ActionMode::PushAll) => TransferControl::PushAll,
+        Some(ActionMode::PushAny | ActionMode::Custom(_)) | None => TransferControl::PushAny,
+    }
 }
 
-fn node_mode(behavior: &NodeBehavior) -> Option<&NodeModeConfig> {
+/// Returns the configured capacity of a capacity-bounded target node. Both Pool
+/// and Queue nodes treat `capacity` as a hard upper bound on the value they store
+/// (validation rejects an over-capacity initial value for each), so both are
+/// enforced at runtime. Other node kinds have no stored-value capacity.
+fn node_capacity(node: &CompiledNode) -> Option<u64> {
+    match node.behavior() {
+        NodeBehavior::Pool(config) => config.capacity(),
+        NodeBehavior::Queue(config) => config.capacity().map(NonZeroU64::get),
+        _ => None,
+    }
+}
+
+fn routes_tokens(
+    node: &CompiledNode,
+    node_index: usize,
+    control: TransferControl,
+    edges: &[ResourceEdge],
+) -> bool {
+    matches!(control, TransferControl::PushAny | TransferControl::PushAll)
+        && matches!(node.behavior(), NodeBehavior::SortingGate(_) | NodeBehavior::MixedGate(_))
+        && edges.iter().all(|edge| edge.source == node_index && edge.token_size.get() == 1)
+}
+
+pub(crate) fn node_mode(behavior: &NodeBehavior) -> Option<&NodeModeConfig> {
     match behavior {
         NodeBehavior::Pool(config) => Some(config.mode()),
         NodeBehavior::Drain(config) => Some(config.mode()),
@@ -568,77 +614,18 @@ fn node_mode(behavior: &NodeBehavior) -> Option<&NodeModeConfig> {
     }
 }
 
-fn normalized_action_mode(mode: ActionMode) -> TransferControl {
-    match mode {
-        ActionMode::PullAny => TransferControl::PullAny,
-        ActionMode::PullAll => TransferControl::PullAll,
-        ActionMode::PushAll => TransferControl::PushAll,
-        ActionMode::PushAny | ActionMode::Custom(_) => TransferControl::PushAny,
-    }
-}
-
-fn is_trigger_gate(nodes: &BTreeMap<NodeId, ScenarioNode>, node_id: &NodeId) -> bool {
-    matches!(nodes[node_id].behavior(), NodeBehavior::TriggerGate(_) | NodeBehavior::MixedGate(_))
-}
-
 fn trigger_targets(
     target: &StateTarget,
     node_target: NodeIndex,
-    edge_index_by_id: &BTreeMap<EdgeId, EdgeIndex>,
+    edge_ids: &[EdgeId],
 ) -> Vec<TriggerTarget> {
     match target {
         StateTarget::Node => vec![TriggerTarget::Node(node_target)],
         StateTarget::ResourceConnection(id) | StateTarget::StateConnection(id) => {
-            vec![TriggerTarget::Edge(edge_index_by_id[id])]
+            let index = edge_ids.binary_search(id).expect("checked triggers name an edge");
+            vec![TriggerTarget::Edge(EdgeIndex(index))]
         }
         StateTarget::Formula(_) => Vec::new(),
-    }
-}
-
-impl CompiledEdge {
-    pub(crate) fn new(
-        id: EdgeId,
-        edge: &ScenarioEdge,
-        transfer: Option<CompiledTransfer>,
-        from_index: usize,
-        to_index: usize,
-    ) -> Self {
-        Self {
-            id,
-            from: edge.from().clone(),
-            to: edge.to().clone(),
-            transfer,
-            connection: edge.connection().clone(),
-            from_index: NodeIndex(from_index),
-            to_index: NodeIndex(to_index),
-        }
-    }
-
-    pub(crate) fn id(&self) -> &EdgeId {
-        &self.id
-    }
-
-    pub(crate) fn from(&self) -> &NodeId {
-        &self.from
-    }
-
-    pub(crate) fn to(&self) -> &NodeId {
-        &self.to
-    }
-
-    pub(crate) fn resource(&self) -> Option<(&ResourceConnection, &CompiledTransfer)> {
-        match (&self.connection, &self.transfer) {
-            (ConnectionSpec::Resource(connection), Some(transfer)) => Some((connection, transfer)),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn source_index(&self) -> usize {
-        self.from_index.0
-    }
-
-    pub(crate) fn target_index(&self) -> usize {
-        self.to_index.0
     }
 }
 
@@ -646,9 +633,7 @@ impl CompiledEdge {
 mod tests {
     use std::sync::Arc;
 
-    use super::{
-        CompiledScenario, Controller, EdgeIndex, NodeIndex, TransferControl, TriggerTarget,
-    };
+    use super::{CompiledScenario, EdgeIndex, NodeIndex, TransferControl, TriggerTarget};
     use crate::{
         testkit::{deterministic_run_config, fixture_scenario},
         types::{
@@ -766,15 +751,17 @@ mod tests {
         assert!(compiled.expressions().state(EdgeIndex::new(0)).is_none());
         assert!(compiled.expressions().state(EdgeIndex::new(2)).is_none());
 
+        let [controller] = compiled.routing().controllers() else {
+            panic!("only the source controls a transfer");
+        };
+        assert_eq!(controller.node, NodeIndex::new(0));
+        let [group] = controller.groups.as_ref() else {
+            panic!("the source pushes one group");
+        };
+        assert_eq!(group.control, TransferControl::PushAny);
         assert_eq!(
-            compiled.routing().controllers(),
-            [Controller {
-                node: NodeIndex::new(0),
-                groups: Box::new([(
-                    TransferControl::PushAny,
-                    Box::from([EdgeIndex::new(0)].as_slice())
-                )]),
-            }]
+            group.edges.iter().map(|edge| edge.index).collect::<Vec<_>>(),
+            [EdgeIndex::new(0)]
         );
         assert_eq!(
             compiled.routing().trigger_outputs(NodeIndex::new(0)),

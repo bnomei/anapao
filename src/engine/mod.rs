@@ -11,6 +11,8 @@ use std::{
     num::NonZeroU64,
 };
 
+use smallvec::SmallVec;
+
 use crate::error::RunError;
 use crate::events::{
     EventSink, EventSinkError, MetricSnapshotEvent, RunEvent, StepEndEvent, StepStartEvent,
@@ -18,8 +20,8 @@ use crate::events::{
 };
 use crate::expr::{CompiledExpr, ExprError};
 use crate::plan::{
-    CompiledEdge, CompiledNode, CompiledTransfer, EdgeIndex, EndCondition, FormulaInput, NodeIndex,
-    RoutingPlan, TransferControl, TriggerTarget,
+    node_mode, CompiledEdge, CompiledNode, CompiledTransfer, ControlGroup, EdgeIndex, EndCondition,
+    FormulaInput, NodeIndex, ResourceEdge, RoutingPlan, TransferControl, TriggerTarget,
 };
 use crate::rng::{rng_from_seed, BaseRng};
 use crate::stochastic::{
@@ -27,10 +29,9 @@ use crate::stochastic::{
     weighted_index_sampler, WeightedIndexSampler,
 };
 use crate::types::{
-    AggregationConfig, CaptureConfig, CaptureSchedule, MetricKey, NodeBehavior, NodeId,
-    NodeModeConfig, NodeSnapshot, RunConfig, RunReport, Selection, SeriesPoint, SeriesTable,
-    TransferRecord, TriggerMode, VariableRuntimeConfig, VariableSnapshot, VariableSourceSpec,
-    VariableUpdateTiming,
+    AggregationConfig, CaptureConfig, CaptureSchedule, MetricKey, NodeBehavior, NodeSnapshot,
+    RunConfig, RunReport, Selection, SeriesPoint, SeriesTable, TransferRecord, TriggerMode,
+    VariableRuntimeConfig, VariableSnapshot, VariableSourceSpec, VariableUpdateTiming,
 };
 use crate::CompiledScenario;
 
@@ -515,13 +516,9 @@ fn total_lane_weight(lanes: &[GateRoutingLane]) -> f64 {
     lanes.iter().fold(0.0, |acc, lane| canonicalize_float(acc + lane.weight.max(0.0)))
 }
 
-fn compiled_plan_error(detail: impl Into<String>) -> RunError {
-    RunError::InvalidRunConfig { name: "compiled_plan".to_string(), reason: detail.into() }
-}
-
 #[derive(Debug, Clone)]
 struct GateRoutingLane {
-    /// Edge and target node this lane feeds; `None` drops the token.
+    /// Edge this lane feeds and its position in the group; `None` drops the token.
     target: Option<(EdgeIndex, usize)>,
     weight: f64,
 }
@@ -588,7 +585,7 @@ impl TimelineRuntimeState {
     fn from_compiled(compiled: &CompiledScenario, state: &EngineState) -> Self {
         let mut nodes = Vec::new();
 
-        for (index, (_, node)) in compiled.nodes().enumerate() {
+        for (index, node) in compiled.nodes().iter().enumerate() {
             let kind = match node.behavior() {
                 NodeBehavior::Delay(config) => {
                     TimelineNodeKind::Delay { steps: config.delay_steps().get() }
@@ -721,7 +718,8 @@ type EmitEvent<'a> = &'a mut dyn FnMut(RunEvent) -> Result<(), RunError>;
 pub(crate) fn init_state(compiled: &CompiledScenario) -> EngineState {
     let node_values = compiled
         .nodes()
-        .map(|(_, node)| canonicalize_float(node.initial_value()))
+        .iter()
+        .map(|node| canonicalize_float(node.initial_value()))
         .collect::<Vec<_>>();
 
     EngineState { step: 0, node_values }
@@ -929,7 +927,7 @@ fn formula_run_error(name: String, error: ExprError) -> RunError {
 }
 
 fn apply_source_generation(compiled: &CompiledScenario, state: &mut EngineState) {
-    for (index, (_, node)) in compiled.nodes().enumerate() {
+    for (index, node) in compiled.nodes().iter().enumerate() {
         if !matches!(node.behavior(), NodeBehavior::Source) {
             continue;
         }
@@ -1004,15 +1002,6 @@ impl TransferPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct EdgeTransferPlan {
-    edge: EdgeIndex,
-    from_index: usize,
-    to_index: usize,
-    requested: f64,
-    transfer: f64,
-}
-
 /// Applies resource transfers for one step, iterating control groups to a fixpoint.
 ///
 /// A single forward pass over the controllers cannot fire a passive controller
@@ -1042,55 +1031,26 @@ fn apply_edge_transfers(
             let node = compiled.node_at(node_index);
             let mut node_acted = false;
 
-            for ((control, edge_ids), settled) in controller.groups.iter().zip(settled.iter_mut()) {
+            for (group, settled) in controller.groups.iter().zip(settled.iter_mut()) {
                 if *settled == step
-                    || !controller_can_fire(node, state, node_index, edge_ids, triggers)
+                    || !controller_can_fire(node, state, node_index, &group.edges, triggers)
                 {
                     continue;
                 }
                 *settled = step;
 
-                let acted = if should_use_gate_routing(compiled, node_index, *control, edge_ids)? {
-                    apply_gate_edge_group(
-                        compiled,
-                        state,
-                        node_index,
-                        edge_ids,
-                        *control,
-                        runtime_variables,
-                        gates,
-                        timeline,
-                        step,
-                        transfer_collector,
-                    )?
-                } else {
-                    match control {
-                        TransferControl::PullAny | TransferControl::PushAny => {
-                            apply_any_edge_group(
-                                compiled,
-                                state,
-                                edge_ids,
-                                runtime_variables,
-                                timeline,
-                                step,
-                                transfer_collector,
-                            )?
-                        }
-                        TransferControl::PullAll | TransferControl::PushAll => {
-                            apply_all_edge_group(
-                                compiled,
-                                state,
-                                edge_ids,
-                                runtime_variables,
-                                timeline,
-                                step,
-                                transfer_collector,
-                            )?
-                        }
-                    }
+                let mut transfer = TransferContext {
+                    compiled,
+                    variables: runtime_variables,
+                    timeline,
+                    step,
+                    collector: transfer_collector,
                 };
-
-                node_acted |= acted;
+                node_acted |= if group.routes_tokens {
+                    apply_gate_edge_group(&mut transfer, state, group, node_index, gates)?
+                } else {
+                    apply_edge_group(&mut transfer, state, group)?
+                };
             }
 
             let raises_outputs = match gate_behavior(node) {
@@ -1116,33 +1076,96 @@ fn apply_edge_transfers(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_any_edge_group(
-    compiled: &CompiledScenario,
-    state: &mut EngineState,
-    edge_ids: &[EdgeIndex],
-    runtime_variables: &[Option<f64>],
-    timeline: &mut TimelineRuntimeState,
+/// What every transfer of one step shares besides the node values it moves.
+struct TransferContext<'a, C> {
+    compiled: &'a CompiledScenario,
+    variables: &'a [Option<f64>],
+    timeline: &'a mut TimelineRuntimeState,
     step: u64,
-    transfer_collector: &mut impl RunCollector,
+    collector: &'a mut C,
+}
+
+impl<C: RunCollector> TransferContext<'_, C> {
+    /// Returns what the source can give right now: delay and queue nodes only
+    /// offer what they release this step.
+    fn available(&self, state: &EngineState, source: usize) -> f64 {
+        let available = self
+            .timeline
+            .transfer_available_for_source(state, source)
+            .unwrap_or(state.node_values[source]);
+        canonicalize_float(available.max(0.0))
+    }
+
+    /// Moves `transfer` along `edge`, clipped to what the target can still hold.
+    /// The un-accepted remainder stays at the source, modelling backpressure.
+    fn apply(
+        &mut self,
+        state: &mut EngineState,
+        edge: &ResourceEdge,
+        requested: f64,
+        transfer: f64,
+    ) {
+        let transfer = match edge.target_capacity {
+            Some(capacity) => {
+                let held = state.node_values[edge.target].max(0.0);
+                let remaining = canonicalize_float((capacity as f64 - held).max(0.0));
+                canonicalize_float(transfer.min(remaining))
+            }
+            None => transfer,
+        };
+
+        let source = &mut state.node_values[edge.source];
+        *source = canonicalize_float(*source - transfer);
+        let target = &mut state.node_values[edge.target];
+        *target = canonicalize_float(*target + transfer);
+
+        self.timeline.record_release(edge.source, transfer);
+        self.timeline.record_arrival(edge.target, transfer, self.step);
+
+        if self.collector.wants_transfer_records() {
+            let node_ids = self.compiled.node_ids();
+            self.collector.record_transfer(TransferRecord {
+                step: self.step,
+                edge_id: self.compiled.edge_ids()[edge.index.value()].clone(),
+                from_node_id: node_ids[edge.source].clone(),
+                to_node_id: node_ids[edge.target].clone(),
+                requested_amount: canonicalize_float(requested),
+                transferred_amount: canonicalize_float(transfer),
+            });
+        }
+    }
+}
+
+fn apply_edge_group<C: RunCollector>(
+    context: &mut TransferContext<'_, C>,
+    state: &mut EngineState,
+    group: &ControlGroup,
+) -> Result<bool, RunError> {
+    match group.control {
+        TransferControl::PullAny | TransferControl::PushAny => {
+            apply_any_edge_group(context, state, &group.edges)
+        }
+        TransferControl::PullAll | TransferControl::PushAll => {
+            apply_all_edge_group(context, state, &group.edges)
+        }
+    }
+}
+
+fn apply_any_edge_group<C: RunCollector>(
+    context: &mut TransferContext<'_, C>,
+    state: &mut EngineState,
+    edges: &[ResourceEdge],
 ) -> Result<bool, RunError> {
     let mut acted = false;
-    for edge_id in edge_ids {
-        let compiled_edge = compiled.edge_at(*edge_id);
-        let from_available_override =
-            timeline.transfer_available_for_source(state, compiled_edge.source_index());
-        let Some(plan) = plan_edge_transfer_any(
-            compiled,
-            state,
-            *edge_id,
-            compiled_edge,
-            runtime_variables,
-            from_available_override,
-        )?
-        else {
+    for edge in edges {
+        let available = context.available(state, edge.source);
+        let requested =
+            transfer_request(context.compiled, state, edge, available, context.variables)?;
+        let transfer = clamp_transfer_amount(edge.token_size, available, requested);
+        if transfer <= 0.0 {
             continue;
-        };
-        apply_transfer_plan(compiled, state, plan, timeline, step, transfer_collector);
+        }
+        context.apply(state, edge, requested, transfer);
         acted = true;
     }
     Ok(acted)
@@ -1150,60 +1173,52 @@ fn apply_any_edge_group(
 
 /// All-or-nothing transfer group: skips zero-request edges instead of aborting.
 ///
-/// `None` from planning means a trivially empty request (zero fraction / scaled),
+/// A zero quantized request means a trivially empty edge (zero fraction / scaled),
 /// not failure. Atomicity is still enforced over the remaining non-zero plans.
-#[allow(clippy::too_many_arguments)]
-fn apply_all_edge_group(
-    compiled: &CompiledScenario,
+fn apply_all_edge_group<C: RunCollector>(
+    context: &mut TransferContext<'_, C>,
     state: &mut EngineState,
-    edge_ids: &[EdgeIndex],
-    runtime_variables: &[Option<f64>],
-    timeline: &mut TimelineRuntimeState,
-    step: u64,
-    transfer_collector: &mut impl RunCollector,
+    edges: &[ResourceEdge],
 ) -> Result<bool, RunError> {
-    let mut plans = Vec::new();
-    let mut total_requested_by_source = BTreeMap::<usize, f64>::new();
-    let mut available_by_source = BTreeMap::<usize, f64>::new();
+    struct SourceDemand {
+        source: usize,
+        available: f64,
+        requested: f64,
+    }
+    let mut plans = SmallVec::<[(&ResourceEdge, f64, f64); 8]>::new();
+    // A push group has one source and pull groups have few, so a scan beats a map.
+    let mut demands = SmallVec::<[SourceDemand; 4]>::new();
 
-    for edge_id in edge_ids {
-        let compiled_edge = compiled.edge_at(*edge_id);
-        let from_available_override =
-            timeline.transfer_available_for_source(state, compiled_edge.source_index());
-        let Some(plan) = plan_edge_transfer_all(
-            compiled,
-            state,
-            *edge_id,
-            compiled_edge,
-            runtime_variables,
-            from_available_override,
-        )?
-        else {
+    for edge in edges {
+        let available = context.available(state, edge.source);
+        let requested =
+            transfer_request(context.compiled, state, edge, available, context.variables)?;
+        let transfer = quantize_requested_amount(edge.token_size, requested);
+        if transfer <= 0.0 {
             continue;
-        };
-
-        let available = canonicalize_float(
-            from_available_override.unwrap_or(state.node_values[plan.from_index]).max(0.0),
-        );
-        available_by_source.entry(plan.from_index).or_insert(available);
-
-        let total = total_requested_by_source.entry(plan.from_index).or_insert(0.0);
-        *total = canonicalize_float(*total + plan.transfer);
-        plans.push(plan);
-    }
-
-    for (from_index, requested_total) in total_requested_by_source {
-        let available = available_by_source
-            .get(&from_index)
-            .copied()
-            .unwrap_or(state.node_values[from_index].max(0.0));
-        if canonicalize_float(available) + f64::EPSILON < requested_total {
-            return Ok(false);
         }
+
+        let position = demands.iter().position(|demand| demand.source == edge.source);
+        let demand = match position {
+            Some(position) => &mut demands[position],
+            None => {
+                demands.push(SourceDemand { source: edge.source, available, requested: 0.0 });
+                demands.last_mut().expect("demand was just pushed")
+            }
+        };
+        demand.requested = canonicalize_float(demand.requested + transfer);
+        plans.push((edge, requested, transfer));
     }
 
-    for plan in plans {
-        apply_transfer_plan(compiled, state, plan, timeline, step, transfer_collector);
+    if demands
+        .iter()
+        .any(|demand| canonicalize_float(demand.available) + f64::EPSILON < demand.requested)
+    {
+        return Ok(false);
+    }
+
+    for (edge, requested, transfer) in plans {
+        context.apply(state, edge, requested, transfer);
     }
 
     Ok(true)
@@ -1216,116 +1231,39 @@ enum GateWeightKind {
     Chance,
 }
 
-fn required_resource(
-    edge: &CompiledEdge,
-) -> Result<(&crate::types::ResourceConnection, &CompiledTransfer), RunError> {
-    edge.resource().ok_or_else(|| {
-        compiled_plan_error(format!("edge {} is not a compiled resource transfer", edge.id()))
-    })
-}
-
-fn should_use_gate_routing(
-    compiled: &CompiledScenario,
-    node_index: usize,
-    control: TransferControl,
-    edge_ids: &[EdgeIndex],
-) -> Result<bool, RunError> {
-    if !matches!(control, TransferControl::PushAny | TransferControl::PushAll) {
-        return Ok(false);
-    }
-    if !matches!(
-        gate_behavior(compiled.node_at(node_index)),
-        GateBehavior::Sorting | GateBehavior::Mixed
-    ) {
-        return Ok(false);
-    }
-
-    for edge_id in edge_ids {
-        let edge = compiled.edge_at(*edge_id);
-        let Some((resource, _)) = edge.resource() else {
-            return Err(compiled_plan_error(format!(
-                "routing contains non-resource edge {}",
-                edge.id()
-            )));
-        };
-        if edge.source_index() != node_index || resource.token_size().get() != 1 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_gate_edge_group(
-    compiled: &CompiledScenario,
+fn apply_gate_edge_group<C: RunCollector>(
+    context: &mut TransferContext<'_, C>,
     state: &mut EngineState,
-    from_index: usize,
-    edge_ids: &[EdgeIndex],
-    control: TransferControl,
-    runtime_variables: &[Option<f64>],
+    group: &ControlGroup,
+    gate: usize,
     gates: &mut GateRuntimeState,
-    timeline: &mut TimelineRuntimeState,
-    step: u64,
-    transfer_collector: &mut impl RunCollector,
 ) -> Result<bool, RunError> {
-    let node_id = compiled.node_id_at_index(NodeIndex::new(from_index));
-    let routing =
-        match gate_routing_for_group(compiled, state, node_id, edge_ids, runtime_variables)? {
-            Some(routing) => routing,
-            None => {
-                return Ok(match control {
-                    TransferControl::PullAny | TransferControl::PushAny => apply_any_edge_group(
-                        compiled,
-                        state,
-                        edge_ids,
-                        runtime_variables,
-                        timeline,
-                        step,
-                        transfer_collector,
-                    )?,
-                    TransferControl::PullAll | TransferControl::PushAll => apply_all_edge_group(
-                        compiled,
-                        state,
-                        edge_ids,
-                        runtime_variables,
-                        timeline,
-                        step,
-                        transfer_collector,
-                    )?,
-                });
-            }
-        };
+    let edges = &group.edges;
+    let Some((mode, lanes)) =
+        gate_routing_for_group(context.compiled, state, gate, edges, context.variables)?
+    else {
+        return apply_edge_group(context, state, group);
+    };
 
-    let available_tokens = state.node_values[from_index].max(0.0).floor() as u64;
+    let available_tokens = state.node_values[gate].max(0.0).floor() as u64;
     if available_tokens == 0 {
         return Ok(false);
     }
 
-    let (mode, lanes) = routing;
-    let mut picker = gates.picker(from_index, mode, &lanes);
+    let mut picker = gates.picker(gate, mode, &lanes);
     let mut acted = false;
     for _ in 0..available_tokens {
         let Some(lane) = picker.pick(&lanes).map(|index| &lanes[index]) else {
             continue;
         };
 
-        let Some((edge, to_index)) = lane.target else {
-            let value = &mut state.node_values[from_index];
-            *value = canonicalize_float(*value - 1.0);
-            acted = true;
-            continue;
-        };
-        if to_index == from_index {
-            continue;
+        match lane.target {
+            Some((_, position)) => context.apply(state, &edges[position], 1.0, 1.0),
+            None => {
+                let value = &mut state.node_values[gate];
+                *value = canonicalize_float(*value - 1.0);
+            }
         }
-        apply_transfer_plan(
-            compiled,
-            state,
-            EdgeTransferPlan { edge, from_index, to_index, requested: 1.0, transfer: 1.0 },
-            timeline,
-            step,
-            transfer_collector,
-        );
         acted = true;
     }
 
@@ -1339,25 +1277,17 @@ fn apply_gate_edge_group(
 fn gate_routing_for_group(
     compiled: &CompiledScenario,
     state: &EngineState,
-    node_id: &NodeId,
-    edge_ids: &[EdgeIndex],
+    gate: usize,
+    edges: &[ResourceEdge],
     runtime_variables: &[Option<f64>],
 ) -> Result<Option<(GateRoutingMode, Vec<GateRoutingLane>)>, RunError> {
-    let mut lanes = Vec::<GateRoutingLane>::new();
+    let mut lanes = Vec::<GateRoutingLane>::with_capacity(edges.len() + 1);
     let mut seen_ratio = false;
     let mut seen_percentage = false;
     let mut seen_chance = false;
 
-    for edge_id in edge_ids {
-        let compiled_edge = compiled.edge_at(*edge_id);
-        let to_index = compiled_edge.target_index();
-        let from_index = compiled_edge.source_index();
-        if from_index == to_index {
-            continue;
-        }
-
-        let Some((kind, weight)) =
-            gate_weight_for_edge(compiled, state, *edge_id, compiled_edge, runtime_variables)?
+    for (position, edge) in edges.iter().enumerate() {
+        let Some((kind, weight)) = gate_weight_for_edge(compiled, state, edge, runtime_variables)?
         else {
             continue;
         };
@@ -1371,7 +1301,7 @@ fn gate_routing_for_group(
             GateWeightKind::Chance => seen_chance = true,
         }
 
-        lanes.push(GateRoutingLane { target: Some((*edge_id, to_index)), weight });
+        lanes.push(GateRoutingLane { target: Some((edge.index, position)), weight });
     }
 
     if lanes.is_empty() {
@@ -1380,7 +1310,7 @@ fn gate_routing_for_group(
 
     if seen_ratio && seen_percentage {
         return Err(RunError::InvalidRunConfig {
-            name: format!("nodes.{node_id}.outputs"),
+            name: format!("nodes.{}.outputs", compiled.node_ids()[gate]),
             reason: "gate output distribution cannot mix percentage and whole-number ratio styles"
                 .to_string(),
         });
@@ -1406,12 +1336,10 @@ fn gate_routing_for_group(
 fn gate_weight_for_edge(
     compiled: &CompiledScenario,
     state: &EngineState,
-    edge: EdgeIndex,
-    compiled_edge: &CompiledEdge,
+    edge: &ResourceEdge,
     runtime_variables: &[Option<f64>],
 ) -> Result<Option<(GateWeightKind, f64)>, RunError> {
-    let (_, transfer) = required_resource(compiled_edge)?;
-    match transfer {
+    match &edge.transfer {
         CompiledTransfer::Fixed { amount } => {
             Ok(amount.is_finite().then_some((GateWeightKind::Ratio, canonicalize_float(*amount))))
         }
@@ -1429,15 +1357,8 @@ fn gate_weight_for_edge(
             Ok(weight.is_finite().then_some((GateWeightKind::Chance, canonicalize_float(weight))))
         }
         CompiledTransfer::Expression => {
-            let from_value = state.node_values[compiled_edge.source_index()];
-            let requested = transfer_request(
-                compiled,
-                state,
-                edge,
-                compiled_edge,
-                from_value,
-                runtime_variables,
-            )?;
+            let from_value = state.node_values[edge.source];
+            let requested = transfer_request(compiled, state, edge, from_value, runtime_variables)?;
             Ok(requested
                 .is_finite()
                 .then_some((GateWeightKind::Chance, canonicalize_float(requested))))
@@ -1446,106 +1367,20 @@ fn gate_weight_for_edge(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_edge_transfer_any(
-    compiled: &CompiledScenario,
-    state: &EngineState,
-    edge: EdgeIndex,
-    compiled_edge: &CompiledEdge,
-    runtime_variables: &[Option<f64>],
-    from_value_override: Option<f64>,
-) -> Result<Option<EdgeTransferPlan>, RunError> {
-    let (resource, _) = required_resource(compiled_edge)?;
-    let from_index = compiled_edge.source_index();
-    let to_index = compiled_edge.target_index();
-    if from_index == to_index {
-        return Ok(None);
-    }
-
-    let from_value =
-        canonicalize_float(from_value_override.unwrap_or(state.node_values[from_index]).max(0.0));
-    let requested =
-        transfer_request(compiled, state, edge, compiled_edge, from_value, runtime_variables)?;
-    let transfer = clamp_transfer_amount(resource.token_size(), from_value, requested);
-    if transfer <= 0.0 {
-        return Ok(None);
-    }
-
-    Ok(Some(EdgeTransferPlan { edge, from_index, to_index, requested, transfer }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_edge_transfer_all(
-    compiled: &CompiledScenario,
-    state: &EngineState,
-    edge: EdgeIndex,
-    compiled_edge: &CompiledEdge,
-    runtime_variables: &[Option<f64>],
-    from_value_override: Option<f64>,
-) -> Result<Option<EdgeTransferPlan>, RunError> {
-    let (resource, _) = required_resource(compiled_edge)?;
-    let from_index = compiled_edge.source_index();
-    let to_index = compiled_edge.target_index();
-    if from_index == to_index {
-        return Ok(None);
-    }
-
-    let from_value =
-        canonicalize_float(from_value_override.unwrap_or(state.node_values[from_index]).max(0.0));
-    let requested =
-        transfer_request(compiled, state, edge, compiled_edge, from_value, runtime_variables)?;
-    let transfer = quantize_requested_amount(resource.token_size(), requested);
-    if transfer <= 0.0 {
-        return Ok(None);
-    }
-
-    Ok(Some(EdgeTransferPlan { edge, from_index, to_index, requested, transfer }))
-}
-
-fn apply_transfer_plan(
-    compiled: &CompiledScenario,
-    state: &mut EngineState,
-    plan: EdgeTransferPlan,
-    timeline: &mut TimelineRuntimeState,
-    step: u64,
-    transfer_collector: &mut impl RunCollector,
-) {
-    let transfer = accepted_arrival(compiled, state, plan.to_index, plan.transfer);
-
-    state.node_values[plan.from_index] =
-        canonicalize_float(state.node_values[plan.from_index] - transfer);
-    state.node_values[plan.to_index] =
-        canonicalize_float(state.node_values[plan.to_index] + transfer);
-
-    timeline.record_release(plan.from_index, transfer);
-    timeline.record_arrival(plan.to_index, transfer, step);
-
-    if transfer_collector.wants_transfer_records() {
-        let edge = compiled.edge_at(plan.edge);
-        transfer_collector.record_transfer(TransferRecord {
-            step,
-            edge_id: edge.id().clone(),
-            from_node_id: edge.from().clone(),
-            to_node_id: edge.to().clone(),
-            requested_amount: canonicalize_float(plan.requested),
-            transferred_amount: canonicalize_float(transfer),
-        });
-    }
-}
-
 fn controller_can_fire(
     node: &CompiledNode,
     state: &EngineState,
     node_index: usize,
-    edge_ids: &[EdgeIndex],
+    edges: &[ResourceEdge],
     triggers: &StepTriggers,
 ) -> bool {
-    match node_mode(node).map_or(&TriggerMode::Automatic, |mode| &mode.trigger_mode) {
+    match node_mode(node.behavior()).map_or(&TriggerMode::Automatic, |mode| &mode.trigger_mode) {
         TriggerMode::Automatic => true,
         TriggerMode::Interactive => false,
         TriggerMode::Enabling => state.step == 0,
         TriggerMode::Passive => {
-            triggers.nodes[node_index] || edge_ids.iter().any(|edge| triggers.edges[edge.value()])
+            triggers.nodes[node_index]
+                || edges.iter().any(|edge| triggers.edges[edge.index.value()])
         }
         TriggerMode::Custom(_) => true,
     }
@@ -1557,58 +1392,6 @@ fn gate_behavior(node: &CompiledNode) -> GateBehavior {
         NodeBehavior::TriggerGate(_) => GateBehavior::Trigger,
         NodeBehavior::MixedGate(_) => GateBehavior::Mixed,
         _ => GateBehavior::None,
-    }
-}
-
-/// Returns the configured capacity of a capacity-bounded target node. Both Pool
-/// and Queue nodes treat `capacity` as a hard upper bound on the value they store
-/// (validation rejects an over-capacity initial value for each), so both are
-/// enforced at runtime. Other node kinds have no stored-value capacity.
-fn node_capacity(node: &CompiledNode) -> Option<u64> {
-    match node.behavior() {
-        NodeBehavior::Pool(config) => config.capacity(),
-        NodeBehavior::Queue(config) => config.capacity().map(NonZeroU64::get),
-        _ => None,
-    }
-}
-
-/// Clips a transfer arriving at `to_index` so a capacity-bounded target (Pool or
-/// Queue) never holds more than its configured capacity. The held inventory is
-/// tracked by the node value (arrivals raise it, releases/outflows lower it), so
-/// the remaining headroom is `capacity - held`. Targets without a capacity are
-/// unaffected. The un-accepted remainder stays at the source node, modelling
-/// buffer backpressure.
-fn accepted_arrival(
-    compiled: &CompiledScenario,
-    state: &EngineState,
-    to_index: usize,
-    transfer: f64,
-) -> f64 {
-    let Some(capacity) = node_capacity(compiled.node_at(to_index)) else {
-        return transfer;
-    };
-    let held = state.node_values[to_index].max(0.0);
-    let remaining = canonicalize_float((capacity as f64 - held).max(0.0));
-    canonicalize_float(transfer.min(remaining))
-}
-
-fn node_mode(node: &CompiledNode) -> Option<&NodeModeConfig> {
-    match node.behavior() {
-        NodeBehavior::Pool(config) => Some(config.mode()),
-        NodeBehavior::Drain(config) => Some(config.mode()),
-        NodeBehavior::SortingGate(config) => Some(config.mode()),
-        NodeBehavior::TriggerGate(config) => Some(config.mode()),
-        NodeBehavior::MixedGate(config) => Some(config.mode()),
-        NodeBehavior::Converter(config) => Some(config.mode()),
-        NodeBehavior::Trader(config) => Some(config.mode()),
-        NodeBehavior::Delay(config) => Some(config.mode()),
-        NodeBehavior::Queue(config) => Some(config.mode()),
-        NodeBehavior::Source
-        | NodeBehavior::Register(_)
-        | NodeBehavior::Process
-        | NodeBehavior::Sink
-        | NodeBehavior::Gate
-        | NodeBehavior::Custom(_) => None,
     }
 }
 
@@ -1624,9 +1407,8 @@ fn apply_state_connections(
     let mut next_step_node_deltas = vec![0.0; state.node_values.len()];
 
     for edge in modifiers {
-        let compiled_edge = compiled.edge_at(*edge);
-        let from_index = compiled_edge.source_index();
-        let to_index = compiled_edge.target_index();
+        let CompiledEdge { source, target } = compiled.edge_at(*edge);
+        let (from_index, to_index) = (source.value(), target.value());
 
         let source_state = state.node_values[from_index];
         if !source_state.is_finite() || source_state == 0.0 {
@@ -1640,7 +1422,7 @@ fn apply_state_connections(
                 origin: source_state,
                 destination: state.node_values[to_index],
             },
-            || format!("edges.{}.connection.state.formula", compiled_edge.id()),
+            || format!("edges.{}.connection.state.formula", compiled.edge_ids()[edge.value()]),
         )?;
 
         let effect = canonicalize_float(delta * source_state);
@@ -1666,13 +1448,11 @@ fn apply_state_connections(
 fn transfer_request(
     compiled: &CompiledScenario,
     state: &EngineState,
-    edge: EdgeIndex,
-    compiled_edge: &CompiledEdge,
+    edge: &ResourceEdge,
     from_value: f64,
     runtime_variables: &[Option<f64>],
 ) -> Result<f64, RunError> {
-    let (_, transfer) = required_resource(compiled_edge)?;
-    let requested = match transfer {
+    let requested = match &edge.transfer {
         CompiledTransfer::Fixed { amount } => *amount,
         CompiledTransfer::Fraction { numerator, denominator } => {
             from_value * (*numerator as f64 / denominator.get() as f64)
@@ -1680,14 +1460,17 @@ fn transfer_request(
         CompiledTransfer::Remaining => from_value,
         CompiledTransfer::MetricScaled { node, factor } => state.node_value(*node) * *factor,
         CompiledTransfer::Expression => evaluate_formula(
-            compiled.expressions().transfer(edge),
+            compiled.expressions().transfer(edge.index),
             &FormulaScope {
                 state,
                 variables: runtime_variables,
                 origin: from_value,
-                destination: state.node_values[compiled_edge.target_index()],
+                destination: state.node_values[edge.target],
             },
-            || format!("edges.{}.transfer.expression.formula", compiled_edge.id()),
+            || {
+                let edge_id = &compiled.edge_ids()[edge.index.value()];
+                format!("edges.{edge_id}.transfer.expression.formula")
+            },
         )?,
     };
 

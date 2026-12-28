@@ -12,8 +12,7 @@ use crate::error::SetupError;
 use crate::expr::ExprRuntime;
 use crate::plan::{
     checked_metric_node, CompiledEdge, CompiledExpressions, CompiledNode, CompiledScenario,
-    CompiledTransfer, EdgeIndex, ExpressionSlots, MetricPlan, NodeIndex, PlanIndexes,
-    PlanProjections, RoutingPlan,
+    CompiledTransfer, ExpressionSlots, MetricPlan, PlanProjections, RoutingPlan,
 };
 use crate::types::{
     BatchConfig, BatchRunTemplate, ConnectionKind, ConnectionSpec, ConverterConfig, DelayConfig,
@@ -69,30 +68,16 @@ fn validate_edge_references(spec: &ScenarioSpec) -> Result<(), SetupError> {
 }
 
 fn assemble_checked_scenario(scenario: Scenario) -> Result<CompiledScenario, SetupError> {
-    let source_spec = scenario.source_spec().clone();
-    let checked_nodes = scenario.nodes().clone();
-    let checked_edges = scenario.edges().clone();
-    let mut validated_expressions = scenario.expressions;
+    let (source_spec, checked_nodes, checked_edges, mut validated_expressions) =
+        scenario.into_parts();
+    let (node_ids, nodes): (Vec<_>, Vec<_>) =
+        checked_nodes.into_iter().map(|(id, node)| (id, CompiledNode::new(node))).unzip();
+    let (edge_ids, checked_edges): (Vec<_>, Vec<_>) = checked_edges.into_iter().unzip();
 
-    let node_ids = checked_nodes.keys().cloned().collect::<Box<[_]>>();
-    let edge_ids = checked_edges.keys().cloned().collect::<Box<[_]>>();
-
-    let node_index_by_id: BTreeMap<NodeId, NodeIndex> = node_ids
-        .iter()
-        .enumerate()
-        .map(|(index, node_id)| (node_id.clone(), NodeIndex::new(index)))
-        .collect();
-    let edge_index_by_id: BTreeMap<EdgeId, EdgeIndex> = edge_ids
-        .iter()
-        .enumerate()
-        .map(|(index, edge_id)| (edge_id.clone(), EdgeIndex::new(index)))
-        .collect();
-    let nodes =
-        node_ids.iter().map(|id| CompiledNode::new(id.clone(), &checked_nodes[id])).collect();
     let mut expression_slots = Vec::with_capacity(edge_ids.len());
+    let mut transfers = Vec::with_capacity(edge_ids.len());
     let mut edges = Vec::with_capacity(edge_ids.len());
-    for id in edge_ids.iter() {
-        let edge = &checked_edges[id];
+    for (id, edge) in edge_ids.iter().zip(&checked_edges) {
         let (transfer, transfer_expression) = match edge.connection() {
             ConnectionSpec::Resource(_) => {
                 let transfer = match edge.transfer() {
@@ -144,13 +129,8 @@ fn assemble_checked_scenario(scenario: Scenario) -> Result<CompiledScenario, Set
         };
         expression_slots
             .push(ExpressionSlots { transfer: transfer_expression, state: state_expression });
-        edges.push(CompiledEdge::new(
-            id.clone(),
-            edge,
-            transfer,
-            node_index_by_id[edge.from()].value(),
-            node_index_by_id[edge.to()].value(),
-        ));
+        transfers.push(transfer);
+        edges.push(CompiledEdge::resolve(edge, &node_ids));
     }
     if !validated_expressions.transfer.is_empty() || !validated_expressions.state.is_empty() {
         return Err(SetupError::InvalidParameter {
@@ -159,18 +139,12 @@ fn assemble_checked_scenario(scenario: Scenario) -> Result<CompiledScenario, Set
         });
     }
 
-    let routing = RoutingPlan::from_checked(
-        &checked_nodes,
-        &checked_edges,
-        &node_index_by_id,
-        &edge_index_by_id,
-    );
+    let routing = RoutingPlan::from_checked(&nodes, &edge_ids, &checked_edges, &edges, transfers);
     let metrics = MetricPlan::from_spec(&source_spec, &node_ids);
     let expressions = CompiledExpressions::from_slots(expression_slots, &source_spec.variables);
     Ok(CompiledScenario::from_validated(
         source_spec,
-        PlanProjections::new(node_ids, edge_ids, nodes, edges.into_boxed_slice()),
-        PlanIndexes::new(node_index_by_id.clone(), edge_index_by_id.clone()),
+        PlanProjections { node_ids, edge_ids, nodes, edges },
         expressions,
         routing,
         metrics,
