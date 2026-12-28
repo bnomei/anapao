@@ -8,21 +8,15 @@
 use std::collections::BTreeMap;
 
 use crate::engine::{
-    resolve_aggregation_selection, run_batch_sample, BatchSample, ResolvedAggregationSelection,
+    resolve_aggregation_metrics, run_batch_sample, BatchSample, ResolvedMetrics, SampledRows,
 };
 use crate::error::RunError;
 use crate::rng::derive_run_seed;
 use crate::types::{
-    BatchConfig, BatchReport, BatchRunSummary, CaptureConfig, ExecutionMode, RunConfig,
+    BatchConfig, BatchReport, BatchRunSummary, CaptureConfig, ExecutionMode, MetricKey, RunConfig,
     SeriesPoint, SeriesTable,
 };
 use crate::CompiledScenario;
-
-#[derive(Debug)]
-struct IndexedBatchSample {
-    run_index: u64,
-    sample: BatchSample,
-}
 
 /// Executes all batch runs and returns summaries plus step-aligned aggregate series.
 ///
@@ -32,24 +26,38 @@ pub(crate) fn run_batch(
     compiled: &CompiledScenario,
     config: &BatchConfig,
 ) -> Result<BatchReport, RunError> {
-    let resolved_metrics =
-        resolve_aggregation_selection(compiled, &config.run_template.aggregation)?;
+    let metrics = resolve_aggregation_metrics(compiled, &config.run_template.aggregation)?;
     let execution_mode = resolved_execution_mode(&config.execution_mode);
-    let mut samples = execute_runs(compiled, config, &execution_mode, &resolved_metrics)?;
-    samples.sort_by_key(|entry| entry.run_index);
+    let mut aggregate = AggregateRows::default();
+    let mut runs = Vec::new();
+    let mut add = |sample: BatchSample| {
+        aggregate.add(&sample.series, metrics.len());
+        runs.push(BatchRunSummary {
+            run_index: runs.len() as u64,
+            seed: sample.seed,
+            completed: sample.completed,
+            steps_executed: sample.steps_executed,
+            final_metrics: sample.final_metrics,
+            manifest: None,
+        });
+        sample.series
+    };
 
-    let aggregate_series = aggregate_series(&samples);
-    let runs = samples
-        .into_iter()
-        .map(|entry| BatchRunSummary {
-            run_index: entry.run_index,
-            seed: entry.sample.seed,
-            completed: entry.sample.completed,
-            steps_executed: entry.sample.steps_executed,
-            final_metrics: entry.sample.final_metrics,
-            manifest: entry.sample.manifest,
-        })
-        .collect::<Vec<_>>();
+    // Sums depend on addition order, so samples are always folded by run index.
+    match execution_mode {
+        ExecutionMode::SingleThread => {
+            let mut buffer = SampledRows::default();
+            for run_index in 0..config.runs {
+                buffer = add(execute_run(compiled, config, run_index, &metrics, buffer)?);
+            }
+        }
+        ExecutionMode::Rayon => {
+            for sample in execute_parallel_runs(compiled, config, &metrics)? {
+                add(sample);
+            }
+        }
+    }
+    let aggregate_series = aggregate.into_series(metrics);
 
     Ok(BatchReport {
         scenario_id: compiled.scenario_id().clone(),
@@ -62,34 +70,15 @@ pub(crate) fn run_batch(
     })
 }
 
-fn execute_runs(
-    compiled: &CompiledScenario,
-    config: &BatchConfig,
-    execution_mode: &ExecutionMode,
-    resolved_metrics: &ResolvedAggregationSelection,
-) -> Result<Vec<IndexedBatchSample>, RunError> {
-    match execution_mode {
-        ExecutionMode::SingleThread => (0..config.runs)
-            .map(|run_index| execute_run(compiled, config, run_index, resolved_metrics))
-            .collect(),
-        ExecutionMode::Rayon => execute_parallel_runs(compiled, config, resolved_metrics),
-    }
-}
-
 fn execute_run(
     compiled: &CompiledScenario,
     config: &BatchConfig,
     run_index: u64,
-    resolved_metrics: &ResolvedAggregationSelection,
-) -> Result<IndexedBatchSample, RunError> {
+    metrics: &ResolvedMetrics,
+    buffer: SampledRows,
+) -> Result<BatchSample, RunError> {
     let run_config = per_run_config(config, run_index);
-    let sample = run_batch_sample(
-        compiled,
-        &run_config,
-        &config.run_template.aggregation,
-        resolved_metrics,
-    )?;
-    Ok(IndexedBatchSample { run_index, sample })
+    run_batch_sample(compiled, &run_config, &config.run_template.aggregation, metrics, buffer)
 }
 
 fn per_run_config(config: &BatchConfig, run_index: u64) -> RunConfig {
@@ -104,13 +93,13 @@ fn per_run_config(config: &BatchConfig, run_index: u64) -> RunConfig {
 fn execute_parallel_runs(
     compiled: &CompiledScenario,
     config: &BatchConfig,
-    resolved_metrics: &ResolvedAggregationSelection,
-) -> Result<Vec<IndexedBatchSample>, RunError> {
+    metrics: &ResolvedMetrics,
+) -> Result<Vec<BatchSample>, RunError> {
     use rayon::prelude::*;
 
     (0..config.runs)
         .into_par_iter()
-        .map(|run_index| execute_run(compiled, config, run_index, resolved_metrics))
+        .map(|run_index| execute_run(compiled, config, run_index, metrics, SampledRows::default()))
         .collect()
 }
 
@@ -118,10 +107,10 @@ fn execute_parallel_runs(
 fn execute_parallel_runs(
     compiled: &CompiledScenario,
     config: &BatchConfig,
-    resolved_metrics: &ResolvedAggregationSelection,
-) -> Result<Vec<IndexedBatchSample>, RunError> {
+    metrics: &ResolvedMetrics,
+) -> Result<Vec<BatchSample>, RunError> {
     (0..config.runs)
-        .map(|run_index| execute_run(compiled, config, run_index, resolved_metrics))
+        .map(|run_index| execute_run(compiled, config, run_index, metrics, SampledRows::default()))
         .collect()
 }
 
@@ -137,34 +126,62 @@ fn resolved_execution_mode(requested: &ExecutionMode) -> ExecutionMode {
     }
 }
 
-fn aggregate_series(
-    samples: &[IndexedBatchSample],
-) -> BTreeMap<crate::types::MetricKey, SeriesTable> {
-    let mut metric_steps = BTreeMap::<crate::types::MetricKey, BTreeMap<u64, (f64, u64)>>::new();
+/// Per-step sums over all folded runs, one row per distinct step in step order.
+#[derive(Debug, Default)]
+struct AggregateRows {
+    steps: Vec<u64>,
+    counts: Vec<u64>,
+    /// Row-major sums with one column per metric.
+    sums: Vec<f64>,
+}
 
-    for entry in samples {
-        for (metric, table) in &entry.sample.series {
-            let step_values = metric_steps.entry(metric.clone()).or_default();
-            for point in &table.points {
-                let (sum, count) = step_values.entry(point.step).or_insert((0.0, 0));
-                *sum += point.value;
-                *count += 1;
+impl AggregateRows {
+    fn add(&mut self, sample: &SampledRows, columns: usize) {
+        // Runs share one schedule, so the next row is nearly always the match.
+        // Only terminal steps that fall off the stride land somewhere else.
+        let mut row = 0;
+        for (step, values) in sample.steps.iter().zip(sample.values.chunks_exact(columns.max(1))) {
+            if self.steps.get(row) != Some(step) {
+                match self.steps.binary_search(step) {
+                    Ok(found) => row = found,
+                    Err(missing) => {
+                        row = missing;
+                        self.steps.insert(row, *step);
+                        self.counts.insert(row, 0);
+                        let at = row * columns;
+                        self.sums.splice(at..at, std::iter::repeat_n(0.0, columns));
+                    }
+                }
             }
+            self.counts[row] += 1;
+            for (sum, value) in self.sums[row * columns..].iter_mut().zip(values) {
+                *sum += value;
+            }
+            row += 1;
         }
     }
 
-    metric_steps
-        .into_iter()
-        .map(|(metric, steps)| {
-            let points = steps
-                .into_iter()
-                .map(|(step, (sum, count))| SeriesPoint::new(step, sum / count as f64))
-                .collect::<Vec<_>>();
-            let mut table = SeriesTable::new(metric.clone());
-            table.points = points;
-            (metric, table)
-        })
-        .collect()
+    fn into_series(self, metrics: ResolvedMetrics) -> BTreeMap<MetricKey, SeriesTable> {
+        if self.steps.is_empty() {
+            return BTreeMap::new();
+        }
+        let columns = metrics.len();
+        metrics
+            .into_keys()
+            .enumerate()
+            .map(|(column, metric)| {
+                let sums = self.sums.iter().skip(column).step_by(columns);
+                let points = self
+                    .steps
+                    .iter()
+                    .zip(&self.counts)
+                    .zip(sums)
+                    .map(|((step, count), sum)| SeriesPoint::new(*step, sum / *count as f64))
+                    .collect();
+                (metric.clone(), SeriesTable { metric, points })
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

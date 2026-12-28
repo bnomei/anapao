@@ -7,7 +7,7 @@
 //! execution core used by single-run and batch paths.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     num::NonZeroU64,
 };
 
@@ -27,10 +27,10 @@ use crate::stochastic::{
     weighted_index_sampler, WeightedIndexSampler,
 };
 use crate::types::{
-    AggregationConfig, CaptureConfig, CaptureSchedule, ManifestRef, MetricKey, NodeBehavior,
-    NodeId, NodeModeConfig, NodeSnapshot, RunConfig, RunReport, Selection, SeriesPoint,
-    SeriesTable, TransferRecord, TriggerMode, VariableRuntimeConfig, VariableSnapshot,
-    VariableSourceSpec, VariableUpdateTiming,
+    AggregationConfig, CaptureConfig, CaptureSchedule, MetricKey, NodeBehavior, NodeId,
+    NodeModeConfig, NodeSnapshot, RunConfig, RunReport, Selection, SeriesPoint, SeriesTable,
+    TransferRecord, TriggerMode, VariableRuntimeConfig, VariableSnapshot, VariableSourceSpec,
+    VariableUpdateTiming,
 };
 use crate::CompiledScenario;
 
@@ -43,12 +43,16 @@ const VARIABLE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0001;
 const GATE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0002;
 
 #[derive(Debug, Clone, PartialEq)]
-/// Mutable step-local inventory for one run: step counter, node values, metrics.
+/// Mutable step-local inventory for one run: step counter and node values.
 pub(crate) struct EngineState {
     pub step: u64,
     pub node_values: Vec<f64>,
-    /// Values of [`CompiledScenario::tracked_metrics`], in the same order.
-    pub metrics: Vec<f64>,
+}
+
+impl EngineState {
+    fn node_value(&self, node: NodeIndex) -> f64 {
+        canonicalize_float(self.node_values[node.value()])
+    }
 }
 
 /// Private retention sink for the single shared simulation transition loop.
@@ -59,19 +63,20 @@ pub(crate) struct EngineState {
 struct FullReportCollector<'a> {
     capture: &'a CaptureConfig,
     report: RunReport,
-    captured_steps: BTreeSet<u64>,
+    last_captured_step: Option<u64>,
+    /// Selected nodes in node order.
+    nodes: Vec<usize>,
+    /// Selected metrics' nodes and points, in metric-key order.
+    series: Vec<(NodeIndex, Vec<SeriesPoint>)>,
     step_transfers: Vec<TransferRecord>,
     emit_transfers: bool,
 }
 
-trait TransferCollector {
-    fn wants_transfer_records(&self) -> bool;
-    fn record_transfer(&mut self, transfer: TransferRecord);
-}
-
-trait RunCollector: TransferCollector {
+trait RunCollector {
     type Output;
 
+    fn wants_transfer_records(&self) -> bool;
+    fn record_transfer(&mut self, transfer: TransferRecord);
     fn capture_step(
         &mut self,
         compiled: &CompiledScenario,
@@ -91,10 +96,31 @@ trait RunCollector: TransferCollector {
 
 impl<'a> FullReportCollector<'a> {
     fn new(compiled: &CompiledScenario, config: &'a RunConfig, emit_transfers: bool) -> Self {
+        let capture = &config.capture;
+        let nodes = match capture.nodes() {
+            Selection::None => Vec::new(),
+            Selection::All => (0..compiled.node_count()).collect(),
+            Selection::Only(nodes) => {
+                nodes.iter().filter_map(|node_id| compiled.node_index(node_id)).collect()
+            }
+        };
+        let series = match capture.metrics() {
+            Selection::None => Vec::new(),
+            Selection::All => {
+                compiled.tracked_metric_nodes().iter().map(|node| (*node, Vec::new())).collect()
+            }
+            Selection::Only(metrics) => metrics
+                .iter()
+                .filter_map(|metric| compiled.metric_node_index(metric))
+                .map(|node| (NodeIndex::new(node), Vec::new()))
+                .collect(),
+        };
         Self {
-            capture: &config.capture,
+            capture,
             report: RunReport::new(compiled.scenario_id().clone(), config.seed),
-            captured_steps: BTreeSet::new(),
+            last_captured_step: None,
+            nodes,
+            series,
             step_transfers: Vec::new(),
             emit_transfers,
         }
@@ -111,22 +137,34 @@ impl RunCollector for FullReportCollector<'_> {
         runtime_variables: &[Option<f64>],
         force: bool,
     ) {
-        if !should_capture_step(self.capture, state.step, force)
-            || !self.captured_steps.insert(state.step)
+        if !should_capture(self.capture.schedule(), state.step, force)
+            || self.last_captured_step == Some(state.step)
         {
             return;
         }
+        self.last_captured_step = Some(state.step);
 
-        let mut snapshot = NodeSnapshot::new(state.step);
-        for (index, node_id) in compiled.node_ids().iter().enumerate() {
-            if selected(self.capture.nodes(), node_id) {
-                snapshot
-                    .values
-                    .insert(node_id.clone(), canonicalize_float(state.node_values[index]));
-            }
-        }
-        if !snapshot.values.is_empty() {
-            self.report.node_snapshots.push(snapshot);
+        // Every snapshot holds the same keys, so later ones copy the previous
+        // map and overwrite its values instead of inserting key by key.
+        if !self.nodes.is_empty() {
+            let node_values =
+                self.nodes.iter().map(|index| canonicalize_float(state.node_values[*index]));
+            let values = match self.report.node_snapshots.last() {
+                Some(previous) => {
+                    let mut values = previous.values.clone();
+                    values.values_mut().zip(node_values).for_each(|(slot, value)| *slot = value);
+                    values
+                }
+                None => {
+                    let node_ids = compiled.node_ids();
+                    self.nodes
+                        .iter()
+                        .map(|index| node_ids[*index].clone())
+                        .zip(node_values)
+                        .collect()
+                }
+            };
+            self.report.node_snapshots.push(NodeSnapshot { step: state.step, values });
         }
 
         if !runtime_variables.is_empty() && !self.capture.variables().is_none() {
@@ -141,29 +179,9 @@ impl RunCollector for FullReportCollector<'_> {
             }
         }
 
-        match self.capture.metrics() {
-            Selection::None => {}
-            Selection::All => {
-                for (metric, value) in compiled.tracked_metrics().iter().zip(&state.metrics) {
-                    let table = self
-                        .report
-                        .series
-                        .entry(metric.clone())
-                        .or_insert_with(|| SeriesTable::new(metric.clone()));
-                    table.points.push(SeriesPoint::new(state.step, canonicalize_float(*value)));
-                }
-            }
-            Selection::Only(metrics) => {
-                for metric in metrics {
-                    let value = metric_value(compiled, state, metric);
-                    let table = self
-                        .report
-                        .series
-                        .entry(metric.clone())
-                        .or_insert_with(|| SeriesTable::new(metric.clone()));
-                    table.points.push(SeriesPoint::new(state.step, canonicalize_float(value)));
-                }
-            }
+        for (node, points) in &mut self.series {
+            let value = canonicalize_float(state.node_value(*node));
+            points.push(SeriesPoint::new(state.step, value));
         }
     }
 
@@ -190,11 +208,25 @@ impl RunCollector for FullReportCollector<'_> {
             .map(|(index, node_id)| (node_id.clone(), canonicalize_float(state.node_values[index])))
             .collect();
         self.report.final_metrics = metric_map(compiled, state);
+        if self.last_captured_step.is_some() {
+            let mut add_table =
+                |(metric, (_, points)): (&MetricKey, (NodeIndex, Vec<SeriesPoint>))| {
+                    let table = SeriesTable { metric: metric.clone(), points };
+                    self.report.series.insert(metric.clone(), table);
+                };
+            match self.capture.metrics() {
+                Selection::None => {}
+                Selection::All => {
+                    compiled.tracked_metrics().iter().zip(self.series).for_each(&mut add_table);
+                }
+                Selection::Only(metrics) => {
+                    metrics.iter().zip(self.series).for_each(&mut add_table);
+                }
+            }
+        }
         self.report
     }
-}
 
-impl TransferCollector for FullReportCollector<'_> {
     fn wants_transfer_records(&self) -> bool {
         self.emit_transfers || !self.capture.transfers().is_none()
     }
@@ -224,40 +256,38 @@ pub(crate) struct BatchSample {
     pub(crate) completed: bool,
     pub(crate) steps_executed: u64,
     pub(crate) final_metrics: BTreeMap<MetricKey, f64>,
-    pub(crate) manifest: Option<ManifestRef>,
-    pub(crate) series: BTreeMap<MetricKey, SeriesTable>,
+    pub(crate) series: SampledRows,
+}
+
+/// Metric observations of one run: one row of values per captured step, with
+/// columns in [`ResolvedMetrics`] order.
+#[derive(Debug, Default)]
+pub(crate) struct SampledRows {
+    pub(crate) steps: Vec<u64>,
+    pub(crate) values: Vec<f64>,
 }
 
 /// Batch-only metric selection resolved from the immutable compiled plan before
-/// any seed starts. Keeping this private prevents the compiled-plan lookup from
-/// leaking into the per-step compact collector path.
+/// any seed starts, in metric-key order. Keeping this private prevents the
+/// compiled-plan lookup from leaking into the per-step compact collector path.
 #[derive(Debug)]
-pub(crate) enum ResolvedAggregationSelection {
-    None,
-    All,
-    Only(Vec<ResolvedAggregationMetric>),
+pub(crate) struct ResolvedMetrics(Vec<(MetricKey, ResolvedMetricSource)>);
+
+#[derive(Debug, Clone, Copy)]
+enum ResolvedMetricSource {
+    /// Tracked metrics are rounded once as a metric and again when captured.
+    /// The second rounding can still move values beyond about 4.5e9.
+    Tracked(NodeIndex),
+    Node(NodeIndex),
 }
 
-#[derive(Debug)]
-pub(crate) struct ResolvedAggregationMetric {
-    metric: MetricKey,
-    source: ResolvedAggregationMetricSource,
-}
+impl ResolvedMetrics {
+    pub(crate) fn into_keys(self) -> impl ExactSizeIterator<Item = MetricKey> {
+        self.0.into_iter().map(|(metric, _)| metric)
+    }
 
-#[derive(Debug)]
-enum ResolvedAggregationMetricSource {
-    Node(usize),
-    TrackedTotal,
-}
-
-impl ResolvedAggregationMetric {
-    fn value(&self, state: &EngineState) -> f64 {
-        match self.source {
-            ResolvedAggregationMetricSource::Node(index) => {
-                canonicalize_float(state.node_values[index])
-            }
-            ResolvedAggregationMetricSource::TrackedTotal => total_node_value(state),
-        }
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -267,20 +297,9 @@ impl ResolvedAggregationMetric {
 /// never allocates report-only diagnostics that it would immediately discard.
 struct BatchSampleCollector<'a> {
     aggregation: &'a AggregationConfig,
-    metrics: &'a ResolvedAggregationSelection,
-    last_captured_step: Option<u64>,
-    series: BTreeMap<MetricKey, SeriesTable>,
+    metrics: &'a ResolvedMetrics,
+    series: SampledRows,
     seed: u64,
-}
-
-impl<'a> BatchSampleCollector<'a> {
-    fn new(
-        aggregation: &'a AggregationConfig,
-        metrics: &'a ResolvedAggregationSelection,
-        seed: u64,
-    ) -> Self {
-        Self { aggregation, metrics, last_captured_step: None, series: BTreeMap::new(), seed }
-    }
 }
 
 impl RunCollector for BatchSampleCollector<'_> {
@@ -288,39 +307,23 @@ impl RunCollector for BatchSampleCollector<'_> {
 
     fn capture_step(
         &mut self,
-        compiled: &CompiledScenario,
+        _compiled: &CompiledScenario,
         state: &EngineState,
         _runtime_variables: &[Option<f64>],
         force: bool,
     ) {
-        if !should_capture_aggregation_step(self.aggregation, state.step, force)
-            || self.last_captured_step == Some(state.step)
+        if self.metrics.0.is_empty()
+            || !should_capture(self.aggregation.schedule(), state.step, force)
+            || self.series.steps.last() == Some(&state.step)
         {
             return;
         }
-        self.last_captured_step = Some(state.step);
 
-        match self.metrics {
-            ResolvedAggregationSelection::None => {}
-            ResolvedAggregationSelection::All => {
-                for (metric, value) in compiled.tracked_metrics().iter().zip(&state.metrics) {
-                    let table = self
-                        .series
-                        .entry(metric.clone())
-                        .or_insert_with(|| SeriesTable::new(metric.clone()));
-                    table.points.push(SeriesPoint::new(state.step, canonicalize_float(*value)));
-                }
-            }
-            ResolvedAggregationSelection::Only(metrics) => {
-                for metric in metrics {
-                    let table = self
-                        .series
-                        .entry(metric.metric.clone())
-                        .or_insert_with(|| SeriesTable::new(metric.metric.clone()));
-                    table.points.push(SeriesPoint::new(state.step, metric.value(state)));
-                }
-            }
-        }
+        self.series.steps.push(state.step);
+        self.series.values.extend(self.metrics.0.iter().map(|(_, source)| match *source {
+            ResolvedMetricSource::Tracked(node) => canonicalize_float(state.node_value(node)),
+            ResolvedMetricSource::Node(node) => state.node_value(node),
+        }));
     }
 
     fn captures_final(&self) -> bool {
@@ -342,13 +345,10 @@ impl RunCollector for BatchSampleCollector<'_> {
             completed,
             steps_executed: state.step,
             final_metrics: metric_map(compiled, state),
-            manifest: None,
             series: self.series,
         }
     }
-}
 
-impl TransferCollector for BatchSampleCollector<'_> {
     fn wants_transfer_records(&self) -> bool {
         false
     }
@@ -724,11 +724,7 @@ pub(crate) fn init_state(compiled: &CompiledScenario) -> EngineState {
         .map(|(_, node)| canonicalize_float(node.initial_value()))
         .collect::<Vec<_>>();
 
-    let metrics = vec![0.0; compiled.tracked_metrics().len()];
-
-    let mut state = EngineState { step: 0, node_values, metrics };
-    refresh_metrics(compiled, &mut state);
-    state
+    EngineState { step: 0, node_values }
 }
 
 /// Advances one run from init to completion without streaming events.
@@ -766,19 +762,22 @@ pub(crate) fn run_single_streaming_for_assertions(
 
 /// Runs one batch seed through the shared transition loop without allocating a
 /// full [`RunReport`]. The batch entry point validates `aggregation` once before
-/// calling this helper for individual seeds.
+/// calling this helper for individual seeds. `buffer` only donates its capacity.
 pub(crate) fn run_batch_sample(
     compiled: &CompiledScenario,
     config: &RunConfig,
     aggregation: &AggregationConfig,
-    metrics: &ResolvedAggregationSelection,
+    metrics: &ResolvedMetrics,
+    mut buffer: SampledRows,
 ) -> Result<BatchSample, RunError> {
+    buffer.steps.clear();
+    buffer.values.clear();
     run_collected(
         compiled,
         config,
         "run-0",
         false,
-        BatchSampleCollector::new(aggregation, metrics, config.seed),
+        BatchSampleCollector { aggregation, metrics, series: buffer, seed: config.seed },
         None,
     )
 }
@@ -883,7 +882,6 @@ fn run_collected<C: RunCollector>(
         timeline.finalize_step();
         apply_state_connections(compiled, &mut state, variables.values())?;
         state.step = attempted_step;
-        refresh_metrics(compiled, &mut state);
         if let Some(emit_event) = emit_event.as_mut() {
             emit_metric_snapshots(run_id, compiled, &state, emit_event)?;
         }
@@ -911,14 +909,12 @@ fn emit_metric_snapshots(
     state: &EngineState,
     emit_event: EmitEvent<'_>,
 ) -> Result<(), RunError> {
-    for (ordinal, (metric, value)) in
-        compiled.tracked_metrics().iter().zip(&state.metrics).enumerate()
-    {
+    for (ordinal, (metric, value)) in tracked_metric_values(compiled, state).enumerate() {
         emit_event(RunEvent::metric_snapshot(
             run_id,
             state.step,
             ordinal as u64,
-            MetricSnapshotEvent { metric: metric.clone(), value: *value },
+            MetricSnapshotEvent { metric: metric.clone(), value },
         ))?;
     }
     Ok(())
@@ -954,6 +950,7 @@ struct StepTriggers {
     nodes: Vec<bool>,
     edges: Vec<bool>,
     grew: bool,
+    raised: bool,
 }
 
 impl StepTriggers {
@@ -964,17 +961,18 @@ impl StepTriggers {
                 TriggerTarget::Edge(edge) => &mut self.edges[edge.value()],
             };
             self.grew |= !*flag;
+            self.raised = true;
             *flag = true;
         }
     }
 }
 
-/// Step-local transfer bookkeeping, allocated once per run and reset each step.
+/// Step-local transfer bookkeeping, allocated once per run.
 #[derive(Debug)]
 struct TransferPhase {
     triggers: StepTriggers,
-    /// Settled flag per controller and position in its group list.
-    settled: Vec<[bool; 4]>,
+    /// Step in which each controller's groups last fired, by group position.
+    settled: Vec<[u64; 4]>,
 }
 
 impl TransferPhase {
@@ -984,15 +982,18 @@ impl TransferPhase {
                 nodes: vec![false; compiled.node_count()],
                 edges: vec![false; compiled.edge_count()],
                 grew: false,
+                raised: false,
             },
-            settled: vec![[false; 4]; compiled.routing().controllers().len()],
+            settled: vec![[0; 4]; compiled.routing().controllers().len()],
         }
     }
 
     fn begin_step(&mut self, routing: &RoutingPlan, state: &EngineState) {
-        self.settled.fill([false; 4]);
-        self.triggers.nodes.fill(false);
-        self.triggers.edges.fill(false);
+        if self.triggers.raised {
+            self.triggers.nodes.fill(false);
+            self.triggers.edges.fill(false);
+            self.triggers.raised = false;
+        }
         for (source, targets) in routing.passive_state_triggers() {
             let source_state = state.node_values[source.value()];
             if !source_state.is_finite() || source_state <= 0.0 {
@@ -1027,7 +1028,7 @@ fn apply_edge_transfers(
     gates: &mut GateRuntimeState,
     timeline: &mut TimelineRuntimeState,
     step: u64,
-    transfer_collector: &mut dyn TransferCollector,
+    transfer_collector: &mut impl RunCollector,
 ) -> Result<(), RunError> {
     let routing = compiled.routing();
     phase.begin_step(routing, state);
@@ -1042,10 +1043,12 @@ fn apply_edge_transfers(
             let mut node_acted = false;
 
             for ((control, edge_ids), settled) in controller.groups.iter().zip(settled.iter_mut()) {
-                if *settled || !controller_can_fire(node, state, node_index, edge_ids, triggers) {
+                if *settled == step
+                    || !controller_can_fire(node, state, node_index, edge_ids, triggers)
+                {
                     continue;
                 }
-                *settled = true;
+                *settled = step;
 
                 let acted = if should_use_gate_routing(compiled, node_index, *control, edge_ids)? {
                     apply_gate_edge_group(
@@ -1121,7 +1124,7 @@ fn apply_any_edge_group(
     runtime_variables: &[Option<f64>],
     timeline: &mut TimelineRuntimeState,
     step: u64,
-    transfer_collector: &mut dyn TransferCollector,
+    transfer_collector: &mut impl RunCollector,
 ) -> Result<bool, RunError> {
     let mut acted = false;
     for edge_id in edge_ids {
@@ -1157,7 +1160,7 @@ fn apply_all_edge_group(
     runtime_variables: &[Option<f64>],
     timeline: &mut TimelineRuntimeState,
     step: u64,
-    transfer_collector: &mut dyn TransferCollector,
+    transfer_collector: &mut impl RunCollector,
 ) -> Result<bool, RunError> {
     let mut plans = Vec::new();
     let mut total_requested_by_source = BTreeMap::<usize, f64>::new();
@@ -1263,7 +1266,7 @@ fn apply_gate_edge_group(
     gates: &mut GateRuntimeState,
     timeline: &mut TimelineRuntimeState,
     step: u64,
-    transfer_collector: &mut dyn TransferCollector,
+    transfer_collector: &mut impl RunCollector,
 ) -> Result<bool, RunError> {
     let node_id = compiled.node_id_at_index(NodeIndex::new(from_index));
     let routing =
@@ -1422,7 +1425,7 @@ fn gate_weight_for_edge(
                 .then_some((GateWeightKind::Percentage, canonicalize_float(weight))))
         }
         CompiledTransfer::MetricScaled { node, factor } => {
-            let weight = canonicalize_float(state.node_values[node.value()]) * *factor;
+            let weight = state.node_value(*node) * *factor;
             Ok(weight.is_finite().then_some((GateWeightKind::Chance, canonicalize_float(weight))))
         }
         CompiledTransfer::Expression => {
@@ -1505,7 +1508,7 @@ fn apply_transfer_plan(
     plan: EdgeTransferPlan,
     timeline: &mut TimelineRuntimeState,
     step: u64,
-    transfer_collector: &mut dyn TransferCollector,
+    transfer_collector: &mut impl RunCollector,
 ) {
     let transfer = accepted_arrival(compiled, state, plan.to_index, plan.transfer);
 
@@ -1675,9 +1678,7 @@ fn transfer_request(
             from_value * (*numerator as f64 / denominator.get() as f64)
         }
         CompiledTransfer::Remaining => from_value,
-        CompiledTransfer::MetricScaled { node, factor } => {
-            canonicalize_float(state.node_values[node.value()]) * *factor
-        }
+        CompiledTransfer::MetricScaled { node, factor } => state.node_value(*node) * *factor,
         CompiledTransfer::Expression => evaluate_formula(
             compiled.expressions().transfer(edge),
             &FormulaScope {
@@ -1766,36 +1767,21 @@ fn evaluate_formula(
     Ok(canonicalize_float(value))
 }
 
-fn refresh_metrics(compiled: &CompiledScenario, state: &mut EngineState) {
-    for (slot, node) in state.metrics.iter_mut().zip(compiled.tracked_metric_nodes()) {
-        *slot = canonicalize_float(state.node_values[node.value()]);
-    }
+/// Pairs the tracked metric keys with their current values.
+fn tracked_metric_values<'a>(
+    compiled: &'a CompiledScenario,
+    state: &'a EngineState,
+) -> impl Iterator<Item = (&'a MetricKey, f64)> {
+    let values = compiled.tracked_metric_nodes().iter().map(|node| state.node_value(*node));
+    compiled.tracked_metrics().iter().zip(values)
 }
 
-/// Pairs the tracked metric keys with their current values.
 fn metric_map(compiled: &CompiledScenario, state: &EngineState) -> BTreeMap<MetricKey, f64> {
-    compiled.tracked_metrics().iter().cloned().zip(state.metrics.iter().copied()).collect()
+    tracked_metric_values(compiled, state).map(|(metric, value)| (metric.clone(), value)).collect()
 }
 
 fn total_node_value(state: &EngineState) -> f64 {
     state.node_values.iter().copied().fold(0.0, |acc, value| canonicalize_float(acc + value))
-}
-
-fn metric_node_index(compiled: &CompiledScenario, metric: &MetricKey) -> Option<usize> {
-    compiled.metric_node_index(metric)
-}
-
-/// Reads a metric from live node values.
-fn metric_value(compiled: &CompiledScenario, state: &EngineState, metric: &MetricKey) -> f64 {
-    if let Some(index) = metric_node_index(compiled, metric) {
-        return canonicalize_float(state.node_values[index]);
-    }
-
-    if compiled.tracked_metrics().contains(metric) {
-        return canonicalize_float(total_node_value(state));
-    }
-
-    0.0
 }
 
 fn end_conditions_met(compiled: &CompiledScenario, state: &EngineState) -> bool {
@@ -1804,8 +1790,7 @@ fn end_conditions_met(compiled: &CompiledScenario, state: &EngineState) -> bool 
 
 fn end_condition_met(state: &EngineState, condition: &EndCondition) -> bool {
     let node_scaled = |node: &NodeIndex| to_scaled_i64(state.node_values[node.value()]);
-    let metric_scaled =
-        |node: &NodeIndex| to_scaled_i64(canonicalize_float(state.node_values[node.value()]));
+    let metric_scaled = |node: &NodeIndex| to_scaled_i64(state.node_value(*node));
     match condition {
         EndCondition::MaxSteps { steps } => state.step >= *steps,
         EndCondition::MetricAtLeast { node, value_scaled } => metric_scaled(node) >= *value_scaled,
@@ -1849,9 +1834,7 @@ fn validate_capture_selection(
 
     if let Selection::Only(metrics) = config.capture.metrics() {
         for metric in metrics {
-            let resolves = metric_node_index(compiled, metric).is_some()
-                || compiled.tracked_metrics().contains(metric);
-            if !resolves {
+            if compiled.metric_node_index(metric).is_none() {
                 return Err(RunError::InvalidRunConfig {
                     name: format!("run.capture.metrics.{metric}"),
                     reason: "does not resolve to a tracked metric or node".to_string(),
@@ -1889,62 +1872,49 @@ fn validate_capture_selection(
 ///
 /// This deliberately runs once at batch entry; compact collectors consume the
 /// resolved values for every derived seed and never look up compiled metrics.
-pub(crate) fn resolve_aggregation_selection(
+pub(crate) fn resolve_aggregation_metrics(
     compiled: &CompiledScenario,
     aggregation: &AggregationConfig,
-) -> Result<ResolvedAggregationSelection, RunError> {
+) -> Result<ResolvedMetrics, RunError> {
     aggregation.validate().map_err(|reason| RunError::InvalidRunConfig {
         name: "batch.aggregation".to_string(),
         reason: reason.to_string(),
     })?;
 
     match aggregation.metrics() {
-        Selection::None => Ok(ResolvedAggregationSelection::None),
-        Selection::All => Ok(ResolvedAggregationSelection::All),
+        Selection::None => Ok(ResolvedMetrics(Vec::new())),
+        Selection::All => Ok(ResolvedMetrics(
+            compiled
+                .tracked_metrics()
+                .iter()
+                .zip(compiled.tracked_metric_nodes())
+                .map(|(metric, node)| (metric.clone(), ResolvedMetricSource::Tracked(*node)))
+                .collect(),
+        )),
         Selection::Only(metrics) => metrics
             .iter()
-            .map(|metric| {
-                let source = if let Some(index) = metric_node_index(compiled, metric) {
-                    ResolvedAggregationMetricSource::Node(index)
-                } else if compiled.tracked_metrics().contains(metric) {
-                    ResolvedAggregationMetricSource::TrackedTotal
-                } else {
-                    return Err(RunError::InvalidRunConfig {
-                        name: format!("batch.aggregation.metrics.{metric}"),
-                        reason: "does not resolve to a tracked metric or node".to_string(),
-                    });
-                };
-                Ok(ResolvedAggregationMetric { metric: metric.clone(), source })
+            .map(|metric| match compiled.metric_node_index(metric) {
+                Some(node) => {
+                    Ok((metric.clone(), ResolvedMetricSource::Node(NodeIndex::new(node))))
+                }
+                None => Err(RunError::InvalidRunConfig {
+                    name: format!("batch.aggregation.metrics.{metric}"),
+                    reason: "does not resolve to a tracked metric or node".to_string(),
+                }),
             })
             .collect::<Result<Vec<_>, _>>()
-            .map(ResolvedAggregationSelection::Only),
+            .map(ResolvedMetrics),
     }
 }
 
-fn should_capture_step(capture: &CaptureConfig, step: u64, force: bool) -> bool {
+fn should_capture(schedule: &CaptureSchedule, step: u64, force: bool) -> bool {
     if force {
         return true;
     }
 
-    match capture.schedule() {
+    match schedule {
         CaptureSchedule::None | CaptureSchedule::Final => false,
-        CaptureSchedule::Every { stride, include_initial, .. } if step == 0 => *include_initial,
-        CaptureSchedule::Every { stride, .. } => step % stride.get() == 0,
-    }
-}
-
-fn should_capture_aggregation_step(
-    aggregation: &AggregationConfig,
-    step: u64,
-    force: bool,
-) -> bool {
-    if force {
-        return true;
-    }
-
-    match aggregation.schedule() {
-        CaptureSchedule::None | CaptureSchedule::Final => false,
-        CaptureSchedule::Every { stride, include_initial, .. } if step == 0 => *include_initial,
+        CaptureSchedule::Every { include_initial, .. } if step == 0 => *include_initial,
         CaptureSchedule::Every { stride, .. } => step % stride.get() == 0,
     }
 }
