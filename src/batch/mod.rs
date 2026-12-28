@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 
 use crate::engine::{
-    resolve_aggregation_metrics, run_batch_sample, BatchSample, ResolvedMetrics, SampledRows,
+    map_with_values, resolve_aggregation_metrics, run_batch_sample, BatchSample, ResolvedMetrics,
+    SampledRows, Workspace,
 };
 use crate::error::RunError;
 use crate::rng::derive_run_seed;
@@ -32,18 +33,11 @@ pub(crate) fn run_batch(
     let mut runs = Vec::<BatchRunSummary>::new();
     let mut add = |sample: BatchSample| {
         aggregate.add(&sample.rows, metrics.len());
-        // Every run reports the same metrics, so later maps copy the previous one
-        // and overwrite its values instead of inserting key by key.
-        let finals = &sample.rows.finals;
+        // Every run reports the same metrics, so later maps copy the previous one.
+        let finals = sample.rows.finals.iter().copied();
         let final_metrics = match runs.last() {
-            Some(previous) => {
-                let mut metrics = previous.final_metrics.clone();
-                metrics.values_mut().zip(finals).for_each(|(slot, value)| *slot = *value);
-                metrics
-            }
-            None => {
-                compiled.tracked_metrics().iter().cloned().zip(finals.iter().copied()).collect()
-            }
+            Some(previous) => map_with_values(&previous.final_metrics, finals),
+            None => compiled.tracked_metrics().iter().cloned().zip(finals).collect(),
         };
         runs.push(BatchRunSummary {
             run_index: runs.len() as u64,
@@ -59,9 +53,12 @@ pub(crate) fn run_batch(
     // Sums depend on addition order, so samples are always folded by run index.
     match execution_mode {
         ExecutionMode::SingleThread => {
+            let mut workspace = Workspace::new(compiled);
             let mut buffer = SampledRows::default();
             for run_index in 0..config.runs {
-                buffer = add(execute_run(compiled, config, run_index, &metrics, buffer)?);
+                let sample =
+                    execute_run(compiled, config, run_index, &metrics, &mut workspace, buffer)?;
+                buffer = add(sample);
             }
         }
         ExecutionMode::Rayon => {
@@ -88,10 +85,12 @@ fn execute_run(
     config: &BatchConfig,
     run_index: u64,
     metrics: &ResolvedMetrics,
+    workspace: &mut Workspace,
     buffer: SampledRows,
 ) -> Result<BatchSample, RunError> {
     let run_config = per_run_config(config, run_index);
-    run_batch_sample(compiled, &run_config, &config.run_template.aggregation, metrics, buffer)
+    let aggregation = &config.run_template.aggregation;
+    run_batch_sample(compiled, &run_config, aggregation, metrics, workspace, buffer)
 }
 
 fn per_run_config(config: &BatchConfig, run_index: u64) -> RunConfig {
@@ -112,7 +111,12 @@ fn execute_parallel_runs(
 
     (0..config.runs)
         .into_par_iter()
-        .map(|run_index| execute_run(compiled, config, run_index, metrics, SampledRows::default()))
+        .map_init(
+            || Workspace::new(compiled),
+            |workspace, run_index| {
+                execute_run(compiled, config, run_index, metrics, workspace, SampledRows::default())
+            },
+        )
         .collect()
 }
 
@@ -122,8 +126,12 @@ fn execute_parallel_runs(
     config: &BatchConfig,
     metrics: &ResolvedMetrics,
 ) -> Result<Vec<BatchSample>, RunError> {
+    let mut workspace = Workspace::new(compiled);
     (0..config.runs)
-        .map(|run_index| execute_run(compiled, config, run_index, metrics, SampledRows::default()))
+        .map(|run_index| {
+            let buffer = SampledRows::default();
+            execute_run(compiled, config, run_index, metrics, &mut workspace, buffer)
+        })
         .collect()
 }
 

@@ -56,6 +56,45 @@ impl EngineState {
     }
 }
 
+/// Working memory of one run. A batch reuses it for all runs of its scenario.
+#[derive(Debug)]
+pub(crate) struct Workspace {
+    state: EngineState,
+    transfer_phase: TransferPhase,
+    timeline: TimelineRuntimeState,
+    /// Last sample per variable source, in source-name order; `None` until first
+    /// sampled.
+    variables: Vec<Option<f64>>,
+    /// What state connections add to each node at the end of a step.
+    deltas: Vec<f64>,
+}
+
+impl Workspace {
+    pub(crate) fn new(compiled: &CompiledScenario) -> Self {
+        let node_count = compiled.node_count();
+        Self {
+            state: EngineState { step: 0, node_values: Vec::with_capacity(node_count) },
+            transfer_phase: TransferPhase::new(compiled),
+            timeline: TimelineRuntimeState::new(compiled),
+            variables: vec![None; compiled.variables().sources.len()],
+            deltas: match compiled.routing().node_modifiers() {
+                [] => Vec::new(),
+                _ => vec![0.0; node_count],
+            },
+        }
+    }
+
+    /// Returns to the state before the first step.
+    fn reset(&mut self, compiled: &CompiledScenario) {
+        self.state.step = 0;
+        self.state.node_values.clear();
+        self.state.node_values.extend_from_slice(compiled.initial_values());
+        self.transfer_phase.settled.fill([0; 4]);
+        self.timeline.reset(&self.state);
+        self.variables.fill(None);
+    }
+}
+
 /// Private retention sink for the single shared simulation transition loop.
 ///
 /// It owns the full single-run report shape while keeping capture policy decisions
@@ -145,17 +184,12 @@ impl RunCollector for FullReportCollector<'_> {
         }
         self.last_captured_step = Some(state.step);
 
-        // Every snapshot holds the same keys, so later ones copy the previous
-        // map and overwrite its values instead of inserting key by key.
+        // Every snapshot holds the same keys, so later ones copy the previous map.
         if !self.nodes.is_empty() {
             let node_values =
                 self.nodes.iter().map(|index| canonicalize_float(state.node_values[*index]));
             let values = match self.report.node_snapshots.last() {
-                Some(previous) => {
-                    let mut values = previous.values.clone();
-                    values.values_mut().zip(node_values).for_each(|(slot, value)| *slot = value);
-                    values
-                }
+                Some(previous) => map_with_values(&previous.values, node_values),
                 None => {
                     let node_ids = compiled.node_ids();
                     self.nodes
@@ -169,14 +203,20 @@ impl RunCollector for FullReportCollector<'_> {
         }
 
         if !runtime_variables.is_empty() && !self.capture.variables().is_none() {
-            let mut snapshot = VariableSnapshot::new(state.step);
-            for (name, value) in compiled.variables().sources.keys().zip(runtime_variables) {
-                if let (Some(value), true) = (value, selected(self.capture.variables(), name)) {
-                    snapshot.values.insert(name.clone(), canonicalize_float(*value));
+            let names = compiled.variables().sources.keys();
+            let sampled = names.zip(runtime_variables).filter_map(|(name, value)| {
+                let value = value.filter(|_| selected(self.capture.variables(), name))?;
+                Some((name, canonicalize_float(value)))
+            });
+            // The first refresh settles which variables ever get a value.
+            let values = match self.report.variable_snapshots.last() {
+                Some(previous) => {
+                    map_with_values(&previous.values, sampled.map(|(_, value)| value))
                 }
-            }
-            if !snapshot.values.is_empty() {
-                self.report.variable_snapshots.push(snapshot);
+                None => sampled.map(|(name, value)| (name.clone(), value)).collect(),
+            };
+            if !values.is_empty() {
+                self.report.variable_snapshots.push(VariableSnapshot { step: state.step, values });
             }
         }
 
@@ -202,12 +242,13 @@ impl RunCollector for FullReportCollector<'_> {
     ) -> RunReport {
         self.report.steps_executed = state.step;
         self.report.completed = completed;
-        self.report.final_node_values = compiled
-            .node_ids()
-            .iter()
-            .enumerate()
-            .map(|(index, node_id)| (node_id.clone(), canonicalize_float(state.node_values[index])))
-            .collect();
+        let node_values = state.node_values.iter().map(|value| canonicalize_float(*value));
+        self.report.final_node_values = match self.report.node_snapshots.last() {
+            Some(snapshot) if matches!(self.capture.nodes(), Selection::All) => {
+                map_with_values(&snapshot.values, node_values)
+            }
+            _ => compiled.node_ids().iter().cloned().zip(node_values).collect(),
+        };
         self.report.final_metrics = metric_map(compiled, state);
         if self.last_captured_step.is_some() {
             let mut add_table =
@@ -356,21 +397,11 @@ impl RunCollector for BatchSampleCollector<'_> {
 #[derive(Debug)]
 struct VariableRuntimeState<'a> {
     config: &'a VariableRuntimeConfig,
-    /// Last sample per source, in source-name order; `None` until first sampled.
-    values: Vec<Option<f64>>,
-    rng: BaseRng,
+    values: &'a mut [Option<f64>],
+    rng: LazyRng,
 }
 
-impl<'a> VariableRuntimeState<'a> {
-    fn from_compiled(compiled: &'a CompiledScenario, seed: u64) -> Self {
-        let config = compiled.variables();
-        Self {
-            config,
-            values: vec![None; config.sources.len()],
-            rng: rng_from_seed(seed ^ VARIABLE_RNG_SALT),
-        }
-    }
-
+impl VariableRuntimeState<'_> {
     fn refresh_initial(&mut self) {
         if matches!(self.config.update_timing, VariableUpdateTiming::RunStart) {
             self.refresh_all();
@@ -383,29 +414,42 @@ impl<'a> VariableRuntimeState<'a> {
         }
     }
 
-    fn values(&self) -> &[Option<f64>] {
-        &self.values
-    }
-
     fn refresh_all(&mut self) {
         for (slot, source) in self.values.iter_mut().zip(self.config.sources.values()) {
-            if let Some(value) = sample_variable_source(source, &mut self.rng) {
+            if let Some(value) = sample_variable_source(source, self.rng.get()) {
                 *slot = Some(canonicalize_float(value));
             }
         }
     }
 }
 
+/// Random stream that is seeded on its first use; most runs never draw.
+#[derive(Debug)]
+struct LazyRng {
+    seed: u64,
+    rng: Option<BaseRng>,
+}
+
+impl LazyRng {
+    fn new(seed: u64) -> Self {
+        Self { seed, rng: None }
+    }
+
+    fn get(&mut self) -> &mut BaseRng {
+        self.rng.get_or_insert_with(|| rng_from_seed(self.seed))
+    }
+}
+
 #[derive(Debug)]
 struct GateRuntimeState {
-    rng: BaseRng,
+    rng: LazyRng,
     /// Weighted round-robin score per gate node and lane from its last routing.
     balancers: BTreeMap<usize, Vec<(Option<EdgeIndex>, f64)>>,
 }
 
 impl GateRuntimeState {
     fn from_seed(seed: u64) -> Self {
-        Self { rng: rng_from_seed(seed ^ GATE_RNG_SALT), balancers: BTreeMap::new() }
+        Self { rng: LazyRng::new(seed ^ GATE_RNG_SALT), balancers: BTreeMap::new() }
     }
 
     /// Resolves what every token of one routing pass shares: weights and tables.
@@ -445,7 +489,7 @@ impl GateRuntimeState {
                 let total = canonicalize_float(edge_weight + lanes[drop].weight.max(0.0));
                 if total > 0.0 {
                     let percent = canonicalize_float(edge_weight / total * 100.0);
-                    return GatePicker::Percent { percent, edge, drop, rng: &mut self.rng };
+                    return GatePicker::Percent { percent, edge, drop, rng: self.rng.get() };
                 }
             }
         }
@@ -453,7 +497,7 @@ impl GateRuntimeState {
         let weights =
             lanes.iter().map(|lane| canonicalize_float(lane.weight.max(0.0))).collect::<Vec<_>>();
         match weighted_index_sampler(&weights) {
-            Ok(sampler) => GatePicker::Weighted { sampler, rng: &mut self.rng },
+            Ok(sampler) => GatePicker::Weighted { sampler, rng: self.rng.get() },
             Err(_) => GatePicker::Closed,
         }
     }
@@ -534,6 +578,7 @@ enum GateRoutingMode {
 /// Release bookkeeping for one delay or queue node.
 #[derive(Debug)]
 struct TimelineEntry {
+    node: NodeIndex,
     kind: TimelineNodeKind,
     /// Delay arrivals as `(ready_step, amount)`. A node has one fixed delay, so
     /// ready steps never decrease and matured entries sit at the front.
@@ -563,27 +608,33 @@ struct TimelineRuntimeState {
 }
 
 impl TimelineRuntimeState {
-    fn from_compiled(compiled: &CompiledScenario, state: &EngineState) -> Self {
-        let entries = compiled.timeline_nodes().iter().map(|timeline_node| {
-            let kind = timeline_node.kind;
-            let mut entry = TimelineEntry {
-                kind,
-                scheduled: VecDeque::new(),
-                ready: 0.0,
-                incoming: 0.0,
-                budget: 0.0,
-            };
+    fn new(compiled: &CompiledScenario) -> Self {
+        let entries = compiled.timeline_nodes().iter().map(|timeline_node| TimelineEntry {
+            node: timeline_node.node,
+            kind: timeline_node.kind,
+            scheduled: VecDeque::new(),
+            ready: 0.0,
+            incoming: 0.0,
+            budget: 0.0,
+        });
+        Self { entries: entries.collect() }
+    }
 
-            let value = canonicalize_float(state.node_values[timeline_node.node.value()].max(0.0));
+    fn reset(&mut self, state: &EngineState) {
+        for entry in &mut self.entries {
+            entry.scheduled.clear();
+            entry.ready = 0.0;
+            entry.incoming = 0.0;
+            entry.budget = 0.0;
+
+            let value = canonicalize_float(state.node_values[entry.node.value()].max(0.0));
             if value > 0.0 {
-                match kind {
+                match entry.kind {
                     TimelineNodeKind::Delay { steps } => entry.schedule(steps, value),
                     TimelineNodeKind::Queue { .. } => entry.ready = value,
                 }
             }
-            entry
-        });
-        Self { entries: entries.collect() }
+        }
     }
 
     fn begin_step(&mut self, step: u64) {
@@ -670,11 +721,6 @@ fn sample_variable_source(source: &VariableSourceSpec, rng: &mut BaseRng) -> Opt
 /// Receives live events; runs without a listener skip building them.
 type EmitEvent<'a> = &'a mut dyn FnMut(RunEvent) -> Result<(), RunError>;
 
-/// Builds initial engine state from compiled node defaults and tracked metrics.
-pub(crate) fn init_state(compiled: &CompiledScenario) -> EngineState {
-    EngineState { step: 0, node_values: compiled.initial_values().to_vec() }
-}
-
 /// Advances one run from init to completion without streaming events.
 pub(crate) fn run_single(
     compiled: &CompiledScenario,
@@ -716,6 +762,7 @@ pub(crate) fn run_batch_sample(
     config: &RunConfig,
     aggregation: &AggregationConfig,
     metrics: &ResolvedMetrics,
+    workspace: &mut Workspace,
     mut buffer: SampledRows,
 ) -> Result<BatchSample, RunError> {
     buffer.steps.clear();
@@ -726,6 +773,7 @@ pub(crate) fn run_batch_sample(
         config,
         "run-0",
         false,
+        workspace,
         BatchSampleCollector { aggregation, metrics, rows: buffer, seed: config.seed },
         None,
     )
@@ -744,6 +792,7 @@ fn run_single_internal(
         config,
         run_id,
         defer_terminal_step_end,
+        &mut Workspace::new(compiled),
         FullReportCollector::new(compiled, config, emit_event.is_some()),
         emit_event,
     )
@@ -754,18 +803,22 @@ fn run_collected<C: RunCollector>(
     config: &RunConfig,
     run_id: &str,
     defer_terminal_step_end: bool,
+    workspace: &mut Workspace,
     mut collector: C,
     mut emit_event: Option<EmitEvent<'_>>,
 ) -> Result<C::Output, RunError> {
-    let mut state = init_state(compiled);
-    let mut transfer_phase = TransferPhase::new(compiled);
-    let mut variables = VariableRuntimeState::from_compiled(compiled, config.seed);
+    workspace.reset(compiled);
+    let Workspace { state, transfer_phase, timeline, variables, deltas } = workspace;
+    let mut variables = VariableRuntimeState {
+        config: compiled.variables(),
+        values: variables,
+        rng: LazyRng::new(config.seed ^ VARIABLE_RNG_SALT),
+    };
     let mut gates = GateRuntimeState::from_seed(config.seed);
-    let mut timeline = TimelineRuntimeState::from_compiled(compiled, &state);
     variables.refresh_initial();
-    collector.capture_step(compiled, &state, variables.values(), false);
+    collector.capture_step(compiled, state, variables.values, false);
 
-    let mut completed = end_conditions_met(compiled, &state);
+    let mut completed = end_conditions_met(compiled, state);
 
     if let (true, Some(emit_event)) = (completed, emit_event.as_mut()) {
         emit_event(RunEvent::step_start(
@@ -774,7 +827,7 @@ fn run_collected<C: RunCollector>(
             0,
             StepStartEvent { seed: config.seed },
         ))?;
-        emit_metric_snapshots(run_id, compiled, &state, emit_event)?;
+        emit_metric_snapshots(run_id, compiled, state, emit_event)?;
         if !defer_terminal_step_end {
             emit_event(RunEvent::step_end(
                 run_id,
@@ -797,15 +850,15 @@ fn run_collected<C: RunCollector>(
         }
         variables.refresh_for_step(attempted_step);
 
-        apply_source_generation(compiled, &mut state);
+        apply_source_generation(compiled, state);
         timeline.begin_step(attempted_step);
         apply_edge_transfers(
             compiled,
-            &mut transfer_phase,
-            &mut state,
-            variables.values(),
+            transfer_phase,
+            state,
+            variables.values,
             &mut gates,
-            &mut timeline,
+            timeline,
             attempted_step,
             &mut collector,
         )?;
@@ -826,14 +879,14 @@ fn run_collected<C: RunCollector>(
             }
         }
         timeline.finalize_step();
-        apply_state_connections(compiled, &mut state, variables.values())?;
+        apply_state_connections(compiled, state, variables.values, deltas)?;
         state.step = attempted_step;
         if let Some(emit_event) = emit_event.as_mut() {
-            emit_metric_snapshots(run_id, compiled, &state, emit_event)?;
+            emit_metric_snapshots(run_id, compiled, state, emit_event)?;
         }
 
-        collector.capture_step(compiled, &state, variables.values(), false);
-        completed = end_conditions_met(compiled, &state);
+        collector.capture_step(compiled, state, variables.values, false);
+        completed = end_conditions_met(compiled, state);
         let terminal_step_reached = completed || state.step >= config.max_steps;
         if let Some(emit_event) = emit_event.as_mut() {
             if !(defer_terminal_step_end && terminal_step_reached) {
@@ -843,10 +896,10 @@ fn run_collected<C: RunCollector>(
     }
 
     if collector.captures_final() {
-        collector.capture_step(compiled, &state, variables.values(), true);
+        collector.capture_step(compiled, state, variables.values, true);
     }
 
-    Ok(collector.finish(compiled, &state, completed))
+    Ok(collector.finish(compiled, state, completed))
 }
 
 fn emit_metric_snapshots(
@@ -1316,14 +1369,11 @@ fn apply_state_connections(
     compiled: &CompiledScenario,
     state: &mut EngineState,
     runtime_variables: &[Option<f64>],
+    deltas: &mut [f64],
 ) -> Result<(), RunError> {
-    let modifiers = compiled.routing().node_modifiers();
-    if modifiers.is_empty() {
-        return Ok(());
-    }
-    let mut next_step_node_deltas = vec![0.0; state.node_values.len()];
+    deltas.fill(0.0);
 
-    for (edge, CompiledEdge { source, target }) in modifiers {
+    for (edge, CompiledEdge { source, target }) in compiled.routing().node_modifiers() {
         let (from_index, to_index) = (source.value(), target.value());
 
         let source_state = state.node_values[from_index];
@@ -1347,16 +1397,14 @@ fn apply_state_connections(
             continue;
         }
 
-        let slot = &mut next_step_node_deltas[to_index];
+        let slot = &mut deltas[to_index];
         *slot = canonicalize_float(*slot + effect);
     }
 
-    for (index, delta) in next_step_node_deltas.into_iter().enumerate() {
-        if delta == 0.0 {
-            continue;
+    for (value, delta) in state.node_values.iter_mut().zip(deltas) {
+        if *delta != 0.0 {
+            *value = canonicalize_float(*value + *delta);
         }
-        let value = &mut state.node_values[index];
-        *value = canonicalize_float(*value + delta);
     }
 
     Ok(())
@@ -1489,6 +1537,17 @@ fn tracked_metric_values<'a>(
 
 fn metric_map(compiled: &CompiledScenario, state: &EngineState) -> BTreeMap<MetricKey, f64> {
     tracked_metric_values(compiled, state).map(|(metric, value)| (metric.clone(), value)).collect()
+}
+
+/// Pairs the keys of `map` with new values, given in key order. Copying a map is
+/// cheaper than building one from its keys.
+pub(crate) fn map_with_values<K: Clone + Ord>(
+    map: &BTreeMap<K, f64>,
+    values: impl IntoIterator<Item = f64>,
+) -> BTreeMap<K, f64> {
+    let mut map = map.clone();
+    map.values_mut().zip(values).for_each(|(slot, value)| *slot = value);
+    map
 }
 
 fn total_node_value(state: &EngineState) -> f64 {
