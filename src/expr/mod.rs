@@ -75,7 +75,13 @@ enum Op<V> {
     Variable(V),
     Negate,
     Binary(BinaryOp),
-    Call { name: Function, args: usize },
+    /// Binary operation whose right side is a constant or variable, not the stack top.
+    BinaryNumber(BinaryOp, f64),
+    BinaryVariable(BinaryOp, V),
+    Call {
+        name: Function,
+        args: usize,
+    },
 }
 
 impl<V> Program<V> {
@@ -114,15 +120,21 @@ impl<V> Program<V> {
                     len -= 2;
                     op.apply(stack[len], stack[len + 1])?
                 }
+                Op::BinaryNumber(op, rhs) => {
+                    len -= 1;
+                    op.apply(stack[len], *rhs)?
+                }
+                Op::BinaryVariable(op, variable) => {
+                    let rhs = finite(resolve(variable)?)?;
+                    len -= 1;
+                    op.apply(stack[len], rhs)?
+                }
                 Op::Call { name, args } => {
                     len -= args;
                     name.call(&stack[len..len + args])?
                 }
             };
-            if !value.is_finite() {
-                return Err(ExprError::NonFiniteResult);
-            }
-            stack[len] = value;
+            stack[len] = finite(value)?;
             len += 1;
         }
         Ok(stack[0])
@@ -269,7 +281,8 @@ impl Builder for TreeBuilder {
     }
 }
 
-/// Emits postfix operations; the nodes themselves carry nothing.
+/// Emits postfix operations; the nodes themselves carry nothing. Operations on
+/// constants are computed here unless they fail, which must wait for evaluation.
 struct ProgramBuilder<V, F> {
     variable: F,
     ops: Vec<Op<V>>,
@@ -280,6 +293,34 @@ struct ProgramBuilder<V, F> {
 impl<V, F: Fn(&str) -> V> ProgramBuilder<V, F> {
     fn new(variable: F) -> Self {
         Self { variable, ops: Vec::new(), len: 0, depth: 0 }
+    }
+
+    /// Replaces the last `operands` operations with `result` if all are constants.
+    /// An operand that ends in a number is nothing but that number.
+    fn fold(
+        &mut self,
+        operands: usize,
+        result: impl FnOnce(&[f64]) -> Result<f64, ExprError>,
+    ) -> bool {
+        let (Some(first), Some(Op::Number(_))) =
+            (self.ops.len().checked_sub(operands), self.ops.last())
+        else {
+            return false;
+        };
+        let constants = self.ops[first..]
+            .iter()
+            .map(|op| match op {
+                Op::Number(value) if value.is_finite() => Some(*value),
+                _ => None,
+            })
+            .collect::<Option<SmallVec<[f64; 4]>>>();
+        let Some(Ok(value)) = constants.map(|constants| finite(result(&constants)?)) else {
+            return false;
+        };
+        self.ops.truncate(first);
+        self.len -= operands;
+        self.emit(Op::Number(value), 0);
+        true
     }
 
     /// Appends an operation that replaces `operands` stack values with its result.
@@ -309,17 +350,35 @@ impl<V, F: Fn(&str) -> V> Builder for ProgramBuilder<V, F> {
     fn unary(&mut self, op: UnaryOp, (): ()) {
         match op {
             UnaryOp::Plus => {}
-            UnaryOp::Minus => self.emit(Op::Negate, 1),
+            UnaryOp::Minus => {
+                if !self.fold(1, |values| Ok(-values[0])) {
+                    self.emit(Op::Negate, 1);
+                }
+            }
         }
     }
 
     fn binary(&mut self, op: BinaryOp, (): (), (): ()) {
-        self.emit(Op::Binary(op), 2);
+        if self.fold(2, |values| op.apply(values[0], values[1])) {
+            return;
+        }
+        self.len -= 1;
+        match self.ops.pop() {
+            Some(Op::Number(rhs)) if rhs.is_finite() => self.emit(Op::BinaryNumber(op, rhs), 1),
+            Some(Op::Variable(rhs)) => self.emit(Op::BinaryVariable(op, rhs), 1),
+            rhs => {
+                self.len += 1;
+                self.ops.extend(rhs);
+                self.emit(Op::Binary(op), 2);
+            }
+        }
     }
 
     fn call(&mut self, name: &str, args: Vec<()>) {
-        let args = args.len();
-        self.emit(Op::Call { name: Function::from_name(name), args }, args);
+        let (name, args) = (Function::from_name(name), args.len());
+        if !self.fold(args, |values| name.call(values)) {
+            self.emit(Op::Call { name, args }, args);
+        }
     }
 }
 
@@ -799,6 +858,10 @@ where
         }
     };
 
+    finite(value)
+}
+
+fn finite(value: f64) -> Result<f64, ExprError> {
     if value.is_finite() {
         Ok(value)
     } else {
@@ -944,7 +1007,7 @@ fn collect_variable_refs(expr: &Expr, out: &mut BTreeSet<String>) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{named_value, CompiledExpr, ExprError, ExprRuntime};
+    use super::{named_value, CompiledExpr, ExprError, ExprRuntime, Program};
 
     impl ExprRuntime {
         fn evaluate_compiled(
@@ -1340,6 +1403,40 @@ mod tests {
             .evaluate("+2 + -(1 + 2)", &BTreeMap::new())
             .expect("expression should evaluate");
         assert_eq!(value, -1.0);
+    }
+
+    #[test]
+    fn programs_evaluate_like_the_expressions_they_come_from() {
+        let variables = BTreeMap::from([("x".to_string(), 7.5), ("zero".to_string(), 0.0)]);
+        let cases = [
+            ("2 + 3 * 4", Ok(14.0)),
+            ("20 - 6 - 4", Ok(10.0)),
+            ("x - 2 / 8", Ok(7.25)),
+            ("2 - x", Ok(-5.5)),
+            ("(x + 1) * (x - 1)", Ok(55.25)),
+            ("--x + +x", Ok(15.0)),
+            ("-(2 + 1) * x", Ok(-22.5)),
+            ("clamp(x, 10, 1 + 1)", Ok(7.5)),
+            ("max(min(x, 3), 1 - 5) % 2", Ok(1.0)),
+            ("x > 7 == 1", Ok(1.0)),
+            ("1-(2-(3-(4-(5-(6-(7-(8-(9-x))))))))", Ok(-2.5)),
+            ("x / (3 - 3)", Err(ExprError::DivisionByZero)),
+            ("1 / 0 + missing", Err(ExprError::DivisionByZero)),
+            ("missing + 1 / 0", Err(ExprError::UnknownVariable { name: "missing".into() })),
+            ("nope(missing)", Err(ExprError::UnknownVariable { name: "missing".into() })),
+            ("nope(1, 2)", Err(ExprError::UnknownFunction { name: "nope".into() })),
+            ("1e999 * zero", Err(ExprError::NonFiniteResult)),
+            ("ln(0)", Err(ExprError::NonFiniteResult)),
+        ];
+        for (expression, expected) in cases {
+            let tree = ExprRuntime::new().compile(expression).expect("expression parses");
+            let read = |name: &String| named_value(&variables, name);
+            let parsed = Program::parse(expression, str::to_string).expect("program parses");
+
+            assert_eq!(tree.evaluate(read), expected, "tree of `{expression}`");
+            assert_eq!(parsed.evaluate(read), expected, "program of `{expression}`");
+            assert_eq!(tree.program(str::to_string), parsed, "flattened `{expression}`");
+        }
     }
 
     #[test]
