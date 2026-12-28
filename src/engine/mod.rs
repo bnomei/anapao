@@ -43,7 +43,8 @@ const GATE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0002;
 pub(crate) struct EngineState {
     pub step: u64,
     pub node_values: Vec<f64>,
-    pub metrics: BTreeMap<MetricKey, f64>,
+    /// Values of [`CompiledScenario::tracked_metrics`], in the same order.
+    pub metrics: Vec<f64>,
 }
 
 /// Private retention sink for the single shared simulation transition loop.
@@ -75,7 +76,7 @@ trait RunCollector: TransferCollector {
         force: bool,
     );
     fn captures_final(&self) -> bool;
-    fn take_step_transfers(&mut self) -> Vec<TransferRecord>;
+    fn drain_step_transfers(&mut self) -> impl Iterator<Item = TransferRecord>;
     fn finish(
         self,
         compiled: &CompiledScenario,
@@ -139,7 +140,7 @@ impl RunCollector for FullReportCollector<'_> {
         match self.capture.metrics() {
             Selection::None => {}
             Selection::All => {
-                for (metric, value) in &state.metrics {
+                for (metric, value) in compiled.tracked_metrics().iter().zip(&state.metrics) {
                     let table = self
                         .report
                         .series
@@ -166,8 +167,8 @@ impl RunCollector for FullReportCollector<'_> {
         captures_final(self.capture.schedule())
     }
 
-    fn take_step_transfers(&mut self) -> Vec<TransferRecord> {
-        std::mem::take(&mut self.step_transfers)
+    fn drain_step_transfers(&mut self) -> impl Iterator<Item = TransferRecord> {
+        self.step_transfers.drain(..)
     }
 
     fn finish(
@@ -184,7 +185,7 @@ impl RunCollector for FullReportCollector<'_> {
             .enumerate()
             .map(|(index, node_id)| (node_id.clone(), canonicalize_float(state.node_values[index])))
             .collect();
-        self.report.final_metrics = state.metrics.clone();
+        self.report.final_metrics = metric_map(compiled, state);
         self.report
     }
 }
@@ -195,10 +196,16 @@ impl TransferCollector for FullReportCollector<'_> {
     }
 
     fn record_transfer(&mut self, transfer: TransferRecord) {
-        if selected(self.capture.transfers(), &transfer.edge_id) {
-            self.report.transfers.push(transfer.clone());
+        let retained = selected(self.capture.transfers(), &transfer.edge_id);
+        match (retained, self.emit_transfers) {
+            (true, true) => {
+                self.report.transfers.push(transfer.clone());
+                self.step_transfers.push(transfer);
+            }
+            (true, false) => self.report.transfers.push(transfer),
+            (false, true) => self.step_transfers.push(transfer),
+            (false, false) => {}
         }
-        self.step_transfers.push(transfer);
     }
 }
 
@@ -277,7 +284,7 @@ impl RunCollector for BatchSampleCollector<'_> {
 
     fn capture_step(
         &mut self,
-        _compiled: &CompiledScenario,
+        compiled: &CompiledScenario,
         state: &EngineState,
         _runtime_variables: &BTreeMap<String, f64>,
         force: bool,
@@ -292,7 +299,7 @@ impl RunCollector for BatchSampleCollector<'_> {
         match self.metrics {
             ResolvedAggregationSelection::None => {}
             ResolvedAggregationSelection::All => {
-                for (metric, value) in &state.metrics {
+                for (metric, value) in compiled.tracked_metrics().iter().zip(&state.metrics) {
                     let table = self
                         .series
                         .entry(metric.clone())
@@ -316,13 +323,13 @@ impl RunCollector for BatchSampleCollector<'_> {
         captures_final(self.aggregation.schedule())
     }
 
-    fn take_step_transfers(&mut self) -> Vec<TransferRecord> {
-        Vec::new()
+    fn drain_step_transfers(&mut self) -> impl Iterator<Item = TransferRecord> {
+        std::iter::empty()
     }
 
     fn finish(
         self,
-        _compiled: &CompiledScenario,
+        compiled: &CompiledScenario,
         state: &EngineState,
         completed: bool,
     ) -> BatchSample {
@@ -330,7 +337,7 @@ impl RunCollector for BatchSampleCollector<'_> {
             seed: self.seed,
             completed,
             steps_executed: state.step,
-            final_metrics: state.metrics.clone(),
+            final_metrics: metric_map(compiled, state),
             manifest: None,
             series: self.series,
         }
@@ -714,6 +721,9 @@ fn sample_variable_source(source: &VariableSourceSpec, rng: &mut BaseRng) -> Opt
     }
 }
 
+/// Receives live events; runs without a listener skip building them.
+type EmitEvent<'a> = &'a mut dyn FnMut(RunEvent) -> Result<(), RunError>;
+
 /// Builds initial engine state from compiled node defaults and tracked metrics.
 pub(crate) fn init_state(compiled: &CompiledScenario) -> EngineState {
     let node_values = compiled
@@ -721,12 +731,7 @@ pub(crate) fn init_state(compiled: &CompiledScenario) -> EngineState {
         .map(|(_, node)| canonicalize_float(node.initial_value()))
         .collect::<Vec<_>>();
 
-    let metrics = compiled
-        .tracked_metrics()
-        .iter()
-        .cloned()
-        .map(|metric| (metric, 0.0))
-        .collect::<BTreeMap<_, _>>();
+    let metrics = vec![0.0; compiled.tracked_metrics().len()];
 
     let mut state = EngineState { step: 0, node_values, metrics };
     refresh_metrics(compiled, &mut state);
@@ -738,8 +743,7 @@ pub(crate) fn run_single(
     compiled: &CompiledScenario,
     config: &RunConfig,
 ) -> Result<RunReport, RunError> {
-    let mut emit = |_event: RunEvent| Ok(());
-    run_single_internal(compiled, config, "run-0", false, false, &mut emit)
+    run_single_internal(compiled, config, "run-0", false, None)
 }
 
 /// Advances one run while pushing live events to `sink` as steps progress.
@@ -750,7 +754,7 @@ pub(crate) fn run_single_streaming(
     sink: &mut dyn EventSink,
 ) -> Result<RunReport, RunError> {
     let mut emit = |event: RunEvent| sink.push(event).map_err(map_event_sink_error);
-    run_single_internal(compiled, config, run_id, false, true, &mut emit)
+    run_single_internal(compiled, config, run_id, false, Some(&mut emit))
 }
 
 /// Streams run events but defers the terminal `step_end` for assertion interleaving.
@@ -764,7 +768,7 @@ pub(crate) fn run_single_streaming_for_assertions(
     sink: &mut dyn EventSink,
 ) -> Result<RunReport, RunError> {
     let mut emit = |event: RunEvent| sink.push(event).map_err(map_event_sink_error);
-    run_single_internal(compiled, config, run_id, true, true, &mut emit)
+    run_single_internal(compiled, config, run_id, true, Some(&mut emit))
 }
 
 /// Runs one batch seed through the shared transition loop without allocating a
@@ -776,14 +780,13 @@ pub(crate) fn run_batch_sample(
     aggregation: &AggregationConfig,
     metrics: &ResolvedAggregationSelection,
 ) -> Result<BatchSample, RunError> {
-    let mut emit = |_event: RunEvent| Ok(());
     run_collected(
         compiled,
         config,
         "run-0",
         false,
         BatchSampleCollector::new(aggregation, metrics, config.seed),
-        &mut emit,
+        None,
     )
 }
 
@@ -792,8 +795,7 @@ fn run_single_internal(
     config: &RunConfig,
     run_id: &str,
     defer_terminal_step_end: bool,
-    emit_transfers: bool,
-    emit_event: &mut dyn FnMut(RunEvent) -> Result<(), RunError>,
+    emit_event: Option<EmitEvent<'_>>,
 ) -> Result<RunReport, RunError> {
     validate_capture_selection(compiled, config)?;
     run_collected(
@@ -801,7 +803,7 @@ fn run_single_internal(
         config,
         run_id,
         defer_terminal_step_end,
-        FullReportCollector::new(compiled, config, emit_transfers),
+        FullReportCollector::new(compiled, config, emit_event.is_some()),
         emit_event,
     )
 }
@@ -812,7 +814,7 @@ fn run_collected<C: RunCollector>(
     run_id: &str,
     defer_terminal_step_end: bool,
     mut collector: C,
-    emit_event: &mut dyn FnMut(RunEvent) -> Result<(), RunError>,
+    mut emit_event: Option<EmitEvent<'_>>,
 ) -> Result<C::Output, RunError> {
     let mut state = init_state(compiled);
     let runtime = ExprRuntime::new();
@@ -826,14 +828,14 @@ fn run_collected<C: RunCollector>(
 
     let mut completed = end_conditions_met(compiled, &state);
 
-    if completed {
+    if let (true, Some(emit_event)) = (completed, emit_event.as_mut()) {
         emit_event(RunEvent::step_start(
             run_id,
             state.step,
             0,
             StepStartEvent { seed: config.seed },
         ))?;
-        emit_metric_snapshots(run_id, state.step, &state.metrics, emit_event)?;
+        emit_metric_snapshots(run_id, compiled, &state, emit_event)?;
         if !defer_terminal_step_end {
             emit_event(RunEvent::step_end(
                 run_id,
@@ -849,12 +851,14 @@ fn run_collected<C: RunCollector>(
             .step
             .checked_add(1)
             .ok_or(RunError::StepOverflow { attempted: u64::MAX, max: config.max_steps })?;
-        emit_event(RunEvent::step_start(
-            run_id,
-            attempted_step,
-            0,
-            StepStartEvent { seed: config.seed },
-        ))?;
+        if let Some(emit_event) = emit_event.as_mut() {
+            emit_event(RunEvent::step_start(
+                run_id,
+                attempted_step,
+                0,
+                StepStartEvent { seed: config.seed },
+            ))?;
+        }
         variables.refresh_for_step(attempted_step);
 
         apply_source_generation(compiled, &mut state);
@@ -871,19 +875,21 @@ fn run_collected<C: RunCollector>(
             attempted_step,
             &mut collector,
         )?;
-        for (ordinal, transfer) in collector.take_step_transfers().into_iter().enumerate() {
-            emit_event(RunEvent::transfer(
-                run_id,
-                transfer.step,
-                ordinal as u64,
-                TransferEvent {
-                    edge_id: transfer.edge_id.clone(),
-                    from_node_id: transfer.from_node_id.clone(),
-                    to_node_id: transfer.to_node_id.clone(),
-                    requested_amount: transfer.requested_amount,
-                    transferred_amount: transfer.transferred_amount,
-                },
-            ))?;
+        if let Some(emit_event) = emit_event.as_mut() {
+            for (ordinal, transfer) in collector.drain_step_transfers().enumerate() {
+                emit_event(RunEvent::transfer(
+                    run_id,
+                    transfer.step,
+                    ordinal as u64,
+                    TransferEvent {
+                        edge_id: transfer.edge_id,
+                        from_node_id: transfer.from_node_id,
+                        to_node_id: transfer.to_node_id,
+                        requested_amount: transfer.requested_amount,
+                        transferred_amount: transfer.transferred_amount,
+                    },
+                ))?;
+            }
         }
         timeline.finalize_step();
         apply_state_connections(
@@ -895,13 +901,17 @@ fn run_collected<C: RunCollector>(
         )?;
         state.step = attempted_step;
         refresh_metrics(compiled, &mut state);
-        emit_metric_snapshots(run_id, state.step, &state.metrics, emit_event)?;
+        if let Some(emit_event) = emit_event.as_mut() {
+            emit_metric_snapshots(run_id, compiled, &state, emit_event)?;
+        }
 
         collector.capture_step(compiled, &state, variables.values(), false);
         completed = end_conditions_met(compiled, &state);
         let terminal_step_reached = completed || state.step >= config.max_steps;
-        if !(defer_terminal_step_end && terminal_step_reached) {
-            emit_event(RunEvent::step_end(run_id, state.step, 0, StepEndEvent { completed }))?;
+        if let Some(emit_event) = emit_event.as_mut() {
+            if !(defer_terminal_step_end && terminal_step_reached) {
+                emit_event(RunEvent::step_end(run_id, state.step, 0, StepEndEvent { completed }))?;
+            }
         }
     }
 
@@ -914,14 +924,16 @@ fn run_collected<C: RunCollector>(
 
 fn emit_metric_snapshots(
     run_id: &str,
-    step: u64,
-    metrics: &BTreeMap<MetricKey, f64>,
-    emit_event: &mut dyn FnMut(RunEvent) -> Result<(), RunError>,
+    compiled: &CompiledScenario,
+    state: &EngineState,
+    emit_event: EmitEvent<'_>,
 ) -> Result<(), RunError> {
-    for (ordinal, (metric, value)) in metrics.iter().enumerate() {
+    for (ordinal, (metric, value)) in
+        compiled.tracked_metrics().iter().zip(&state.metrics).enumerate()
+    {
         emit_event(RunEvent::metric_snapshot(
             run_id,
-            step,
+            state.step,
             ordinal as u64,
             MetricSnapshotEvent { metric: metric.clone(), value: *value },
         ))?;
@@ -1774,7 +1786,6 @@ fn transfer_request(
             };
 
             let step = state.step as f64;
-            let total = total_node_value(state);
             let to_value =
                 Some(canonicalize_float(state.node_values[compiled_edge.target_index()]));
 
@@ -1782,13 +1793,12 @@ fn transfer_request(
                 runtime,
                 compiled_expression,
                 runtime_variables,
-                format!("edges.{}.transfer.expression.formula", compiled_edge.id()),
+                || format!("edges.{}.transfer.expression.formula", compiled_edge.id()),
                 &FormulaBindings {
+                    state,
                     step: canonicalize_float(step),
-                    total: canonicalize_float(total),
                     nodes: canonicalize_float(compiled.node_count() as f64),
                     next_step: canonicalize_float(step + 1.0),
-                    is_positive_total: canonicalize_float(total.max(0.0)),
                     from: Some(canonicalize_float(from_value)),
                     to: to_value,
                     source: None,
@@ -1832,12 +1842,11 @@ fn quantize_requested_amount(token_size: NonZeroU64, requested: f64) -> f64 {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct FormulaBindings {
+struct FormulaBindings<'a> {
+    state: &'a EngineState,
     step: f64,
-    total: f64,
     nodes: f64,
     next_step: f64,
-    is_positive_total: f64,
     from: Option<f64>,
     to: Option<f64>,
     source: Option<f64>,
@@ -1850,20 +1859,20 @@ fn evaluate_compiled_formula(
     runtime: &ExprRuntime,
     expression: &CompiledExpr,
     runtime_variables: &BTreeMap<String, f64>,
-    name: String,
-    bindings: &FormulaBindings,
+    name: impl FnOnce() -> String,
+    bindings: &FormulaBindings<'_>,
 ) -> Result<f64, RunError> {
     let value = runtime
         .evaluate_compiled_with_resolver(expression, |name| {
             resolve_formula_variable(name, bindings, runtime_variables)
         })
-        .map_err(|error| formula_run_error(name, error))?;
+        .map_err(|error| formula_run_error(name(), error))?;
     Ok(canonicalize_float(value))
 }
 
 fn resolve_formula_variable(
     name: &str,
-    bindings: &FormulaBindings,
+    bindings: &FormulaBindings<'_>,
     runtime_variables: &BTreeMap<String, f64>,
 ) -> Option<f64> {
     match name {
@@ -1874,10 +1883,10 @@ fn resolve_formula_variable(
         "available" => bindings.available.or_else(|| runtime_variables.get(name).copied()),
         "S" => bindings.s.or_else(|| runtime_variables.get(name).copied()),
         "step" => Some(bindings.step),
-        "total" => Some(bindings.total),
+        "total" => Some(canonicalize_float(total_node_value(bindings.state))),
         "nodes" => Some(bindings.nodes),
         "next_step" => Some(bindings.next_step),
-        "is_positive_total" => Some(bindings.is_positive_total),
+        "is_positive_total" => Some(canonicalize_float(total_node_value(bindings.state).max(0.0))),
         _ => runtime_variables.get(name).copied(),
     }
 }
@@ -1900,19 +1909,17 @@ fn evaluate_state_formula_delta(
         });
     };
     let step = state.step as f64;
-    let total = total_node_value(state);
 
     evaluate_compiled_formula(
         runtime,
         compiled_expression,
         runtime_variables,
-        format!("edges.{edge_id}.connection.state.formula"),
+        || format!("edges.{edge_id}.connection.state.formula"),
         &FormulaBindings {
+            state,
             step: canonicalize_float(step),
-            total: canonicalize_float(total),
             nodes: canonicalize_float(compiled.node_count() as f64),
             next_step: canonicalize_float(step + 1.0),
-            is_positive_total: canonicalize_float(total.max(0.0)),
             from: None,
             to: None,
             source: Some(canonicalize_float(source_state)),
@@ -1929,15 +1936,19 @@ fn refresh_metrics(compiled: &CompiledScenario, state: &mut EngineState) {
         return;
     }
 
-    let total_value = total_node_value(state);
-
-    for metric in compiled.tracked_metrics() {
-        let value = match metric_node_index(compiled, metric) {
-            Some(index) => state.node_values[index],
-            None => total_value,
+    let mut total = None;
+    for (slot, node) in compiled.tracked_metric_nodes().iter().enumerate() {
+        let value = match node {
+            Some(node) => state.node_values[node.value()],
+            None => *total.get_or_insert_with(|| total_node_value(state)),
         };
-        state.metrics.insert(metric.clone(), canonicalize_float(value));
+        state.metrics[slot] = canonicalize_float(value);
     }
+}
+
+/// Pairs the tracked metric keys with their current values.
+fn metric_map(compiled: &CompiledScenario, state: &EngineState) -> BTreeMap<MetricKey, f64> {
+    compiled.tracked_metrics().iter().cloned().zip(state.metrics.iter().copied()).collect()
 }
 
 fn total_node_value(state: &EngineState) -> f64 {
@@ -1964,10 +1975,6 @@ fn metric_value(compiled: &CompiledScenario, state: &EngineState, metric: &Metri
 
     if compiled.tracked_metrics().contains(metric) {
         return canonicalize_float(total_node_value(state));
-    }
-
-    if let Some(value) = state.metrics.get(metric).copied() {
-        return canonicalize_float(value);
     }
 
     0.0

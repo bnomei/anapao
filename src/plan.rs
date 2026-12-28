@@ -96,6 +96,8 @@ pub(crate) struct RoutingPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MetricPlan {
     tracked: Box<[MetricKey]>,
+    /// Node behind each tracked metric; `None` reads the all-node total.
+    tracked_nodes: Box<[Option<NodeIndex>]>,
     node_index_by_name: BTreeMap<String, NodeIndex>,
 }
 
@@ -231,6 +233,10 @@ impl CompiledScenario {
 
     pub(crate) fn tracked_metrics(&self) -> &[MetricKey] {
         self.0.metrics.tracked()
+    }
+
+    pub(crate) fn tracked_metric_nodes(&self) -> &[Option<NodeIndex>] {
+        &self.0.metrics.tracked_nodes
     }
 
     pub(crate) fn variables(&self) -> &crate::types::VariableRuntimeConfig {
@@ -411,12 +417,18 @@ impl MetricPlan {
         spec: &ScenarioSpec,
         node_index_by_id: &BTreeMap<NodeId, NodeIndex>,
     ) -> Self {
+        let node_index_by_name: BTreeMap<String, NodeIndex> = node_index_by_id
+            .iter()
+            .map(|(node_id, index)| (node_id.as_str().to_string(), *index))
+            .collect();
         Self {
             tracked: spec.tracked_metrics.iter().cloned().collect(),
-            node_index_by_name: node_index_by_id
+            tracked_nodes: spec
+                .tracked_metrics
                 .iter()
-                .map(|(node_id, index)| (node_id.as_str().to_string(), *index))
+                .map(|metric| node_index_by_name.get(metric.as_str()).copied())
                 .collect(),
+            node_index_by_name,
         }
     }
 
