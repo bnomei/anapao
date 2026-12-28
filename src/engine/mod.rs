@@ -16,10 +16,10 @@ use crate::events::{
     EventSink, EventSinkError, MetricSnapshotEvent, RunEvent, StepEndEvent, StepStartEvent,
     TransferEvent,
 };
-use crate::expr::{CompiledExpr, ExprError, ExprRuntime};
+use crate::expr::{CompiledExpr, ExprError};
 use crate::plan::{
-    CompiledEdge, CompiledNode, CompiledTransfer, EdgeIndex, NodeIndex, RoutingPlan,
-    TransferControl, TriggerTarget,
+    CompiledEdge, CompiledNode, CompiledTransfer, EdgeIndex, EndCondition, FormulaInput, NodeIndex,
+    RoutingPlan, TransferControl, TriggerTarget,
 };
 use crate::rng::{rng_from_seed, BaseRng};
 use crate::stochastic::{
@@ -27,10 +27,10 @@ use crate::stochastic::{
     weighted_index_sampler, WeightedIndexSampler,
 };
 use crate::types::{
-    AggregationConfig, CaptureConfig, CaptureSchedule, EdgeId, EndConditionSpec, ManifestRef,
-    MetricKey, NodeBehavior, NodeId, NodeModeConfig, NodeSnapshot, RunConfig, RunReport, Selection,
-    SeriesPoint, SeriesTable, TransferRecord, TriggerMode, VariableSnapshot, VariableSourceSpec,
-    VariableUpdateTiming,
+    AggregationConfig, CaptureConfig, CaptureSchedule, ManifestRef, MetricKey, NodeBehavior,
+    NodeId, NodeModeConfig, NodeSnapshot, RunConfig, RunReport, Selection, SeriesPoint,
+    SeriesTable, TransferRecord, TriggerMode, VariableRuntimeConfig, VariableSnapshot,
+    VariableSourceSpec, VariableUpdateTiming,
 };
 use crate::CompiledScenario;
 
@@ -76,7 +76,7 @@ trait RunCollector: TransferCollector {
         &mut self,
         compiled: &CompiledScenario,
         state: &EngineState,
-        runtime_variables: &BTreeMap<String, f64>,
+        runtime_variables: &[Option<f64>],
         force: bool,
     );
     fn captures_final(&self) -> bool;
@@ -108,7 +108,7 @@ impl RunCollector for FullReportCollector<'_> {
         &mut self,
         compiled: &CompiledScenario,
         state: &EngineState,
-        runtime_variables: &BTreeMap<String, f64>,
+        runtime_variables: &[Option<f64>],
         force: bool,
     ) {
         if !should_capture_step(self.capture, state.step, force)
@@ -131,8 +131,8 @@ impl RunCollector for FullReportCollector<'_> {
 
         if !runtime_variables.is_empty() && !self.capture.variables().is_none() {
             let mut snapshot = VariableSnapshot::new(state.step);
-            for (name, value) in runtime_variables {
-                if selected(self.capture.variables(), name) {
+            for (name, value) in compiled.variables().sources.keys().zip(runtime_variables) {
+                if let (Some(value), true) = (value, selected(self.capture.variables(), name)) {
                     snapshot.values.insert(name.clone(), canonicalize_float(*value));
                 }
             }
@@ -290,7 +290,7 @@ impl RunCollector for BatchSampleCollector<'_> {
         &mut self,
         compiled: &CompiledScenario,
         state: &EngineState,
-        _runtime_variables: &BTreeMap<String, f64>,
+        _runtime_variables: &[Option<f64>],
         force: bool,
     ) {
         if !should_capture_aggregation_step(self.aggregation, state.step, force)
@@ -357,63 +357,43 @@ impl TransferCollector for BatchSampleCollector<'_> {
 }
 
 #[derive(Debug)]
-struct VariableRuntimeState {
-    timing: VariableUpdateTiming,
-    sources: BTreeMap<String, VariableSourceSpec>,
-    values: BTreeMap<String, f64>,
+struct VariableRuntimeState<'a> {
+    config: &'a VariableRuntimeConfig,
+    /// Last sample per source, in source-name order; `None` until first sampled.
+    values: Vec<Option<f64>>,
     rng: BaseRng,
 }
 
-/// Borrowed view of ASTs retained by the immutable compiled plan.
-#[derive(Debug, Clone, Copy)]
-struct ExpressionPlanRef<'a>(&'a CompiledScenario);
-
-impl<'a> ExpressionPlanRef<'a> {
-    fn new(compiled: &'a CompiledScenario) -> Self {
-        Self(compiled)
-    }
-
-    fn transfer_expression(&self, edge_id: &EdgeId) -> Option<&'a CompiledExpr> {
-        let edge = EdgeIndex::new(self.0.edge_index(edge_id)?);
-        self.0.expressions().transfer(edge)
-    }
-
-    fn state_expression(&self, edge_id: &EdgeId) -> Option<&'a CompiledExpr> {
-        let edge = EdgeIndex::new(self.0.edge_index(edge_id)?);
-        self.0.expressions().state(edge)
-    }
-}
-
-impl VariableRuntimeState {
-    fn from_compiled(compiled: &CompiledScenario, seed: u64) -> Self {
+impl<'a> VariableRuntimeState<'a> {
+    fn from_compiled(compiled: &'a CompiledScenario, seed: u64) -> Self {
+        let config = compiled.variables();
         Self {
-            timing: compiled.variables().update_timing.clone(),
-            sources: compiled.variables().sources.clone(),
-            values: BTreeMap::new(),
+            config,
+            values: vec![None; config.sources.len()],
             rng: rng_from_seed(seed ^ VARIABLE_RNG_SALT),
         }
     }
 
     fn refresh_initial(&mut self) {
-        if matches!(self.timing, VariableUpdateTiming::RunStart) {
+        if matches!(self.config.update_timing, VariableUpdateTiming::RunStart) {
             self.refresh_all();
         }
     }
 
     fn refresh_for_step(&mut self, _step: u64) {
-        if matches!(self.timing, VariableUpdateTiming::EveryStep) {
+        if matches!(self.config.update_timing, VariableUpdateTiming::EveryStep) {
             self.refresh_all();
         }
     }
 
-    fn values(&self) -> &BTreeMap<String, f64> {
+    fn values(&self) -> &[Option<f64>] {
         &self.values
     }
 
     fn refresh_all(&mut self) {
-        for (name, source) in &self.sources {
+        for (slot, source) in self.values.iter_mut().zip(self.config.sources.values()) {
             if let Some(value) = sample_variable_source(source, &mut self.rng) {
-                self.values.insert(name.clone(), canonicalize_float(value));
+                *slot = Some(canonicalize_float(value));
             }
         }
     }
@@ -830,8 +810,6 @@ fn run_collected<C: RunCollector>(
     mut emit_event: Option<EmitEvent<'_>>,
 ) -> Result<C::Output, RunError> {
     let mut state = init_state(compiled);
-    let runtime = ExprRuntime::new();
-    let expression_cache = ExpressionPlanRef::new(compiled);
     let mut transfer_phase = TransferPhase::new(compiled);
     let mut variables = VariableRuntimeState::from_compiled(compiled, config.seed);
     let mut gates = GateRuntimeState::from_seed(config.seed);
@@ -880,8 +858,6 @@ fn run_collected<C: RunCollector>(
             compiled,
             &mut transfer_phase,
             &mut state,
-            &runtime,
-            &expression_cache,
             variables.values(),
             &mut gates,
             &mut timeline,
@@ -905,13 +881,7 @@ fn run_collected<C: RunCollector>(
             }
         }
         timeline.finalize_step();
-        apply_state_connections(
-            compiled,
-            &mut state,
-            &runtime,
-            &expression_cache,
-            variables.values(),
-        )?;
+        apply_state_connections(compiled, &mut state, variables.values())?;
         state.step = attempted_step;
         refresh_metrics(compiled, &mut state);
         if let Some(emit_event) = emit_event.as_mut() {
@@ -1053,9 +1023,7 @@ fn apply_edge_transfers(
     compiled: &CompiledScenario,
     phase: &mut TransferPhase,
     state: &mut EngineState,
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
     gates: &mut GateRuntimeState,
     timeline: &mut TimelineRuntimeState,
     step: u64,
@@ -1086,8 +1054,6 @@ fn apply_edge_transfers(
                         node_index,
                         edge_ids,
                         *control,
-                        runtime,
-                        expression_cache,
                         runtime_variables,
                         gates,
                         timeline,
@@ -1101,8 +1067,6 @@ fn apply_edge_transfers(
                                 compiled,
                                 state,
                                 edge_ids,
-                                runtime,
-                                expression_cache,
                                 runtime_variables,
                                 timeline,
                                 step,
@@ -1114,8 +1078,6 @@ fn apply_edge_transfers(
                                 compiled,
                                 state,
                                 edge_ids,
-                                runtime,
-                                expression_cache,
                                 runtime_variables,
                                 timeline,
                                 step,
@@ -1156,9 +1118,7 @@ fn apply_any_edge_group(
     compiled: &CompiledScenario,
     state: &mut EngineState,
     edge_ids: &[EdgeIndex],
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
     timeline: &mut TimelineRuntimeState,
     step: u64,
     transfer_collector: &mut dyn TransferCollector,
@@ -1173,8 +1133,6 @@ fn apply_any_edge_group(
             state,
             *edge_id,
             compiled_edge,
-            runtime,
-            expression_cache,
             runtime_variables,
             from_available_override,
         )?
@@ -1196,9 +1154,7 @@ fn apply_all_edge_group(
     compiled: &CompiledScenario,
     state: &mut EngineState,
     edge_ids: &[EdgeIndex],
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
     timeline: &mut TimelineRuntimeState,
     step: u64,
     transfer_collector: &mut dyn TransferCollector,
@@ -1216,8 +1172,6 @@ fn apply_all_edge_group(
             state,
             *edge_id,
             compiled_edge,
-            runtime,
-            expression_cache,
             runtime_variables,
             from_available_override,
         )?
@@ -1305,52 +1259,39 @@ fn apply_gate_edge_group(
     from_index: usize,
     edge_ids: &[EdgeIndex],
     control: TransferControl,
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
     gates: &mut GateRuntimeState,
     timeline: &mut TimelineRuntimeState,
     step: u64,
     transfer_collector: &mut dyn TransferCollector,
 ) -> Result<bool, RunError> {
     let node_id = compiled.node_id_at_index(NodeIndex::new(from_index));
-    let routing = match gate_routing_for_group(
-        compiled,
-        state,
-        node_id,
-        edge_ids,
-        runtime,
-        expression_cache,
-        runtime_variables,
-    )? {
-        Some(routing) => routing,
-        None => {
-            return Ok(match control {
-                TransferControl::PullAny | TransferControl::PushAny => apply_any_edge_group(
-                    compiled,
-                    state,
-                    edge_ids,
-                    runtime,
-                    expression_cache,
-                    runtime_variables,
-                    timeline,
-                    step,
-                    transfer_collector,
-                )?,
-                TransferControl::PullAll | TransferControl::PushAll => apply_all_edge_group(
-                    compiled,
-                    state,
-                    edge_ids,
-                    runtime,
-                    expression_cache,
-                    runtime_variables,
-                    timeline,
-                    step,
-                    transfer_collector,
-                )?,
-            });
-        }
-    };
+    let routing =
+        match gate_routing_for_group(compiled, state, node_id, edge_ids, runtime_variables)? {
+            Some(routing) => routing,
+            None => {
+                return Ok(match control {
+                    TransferControl::PullAny | TransferControl::PushAny => apply_any_edge_group(
+                        compiled,
+                        state,
+                        edge_ids,
+                        runtime_variables,
+                        timeline,
+                        step,
+                        transfer_collector,
+                    )?,
+                    TransferControl::PullAll | TransferControl::PushAll => apply_all_edge_group(
+                        compiled,
+                        state,
+                        edge_ids,
+                        runtime_variables,
+                        timeline,
+                        step,
+                        transfer_collector,
+                    )?,
+                });
+            }
+        };
 
     let available_tokens = state.node_values[from_index].max(0.0).floor() as u64;
     if available_tokens == 0 {
@@ -1397,9 +1338,7 @@ fn gate_routing_for_group(
     state: &EngineState,
     node_id: &NodeId,
     edge_ids: &[EdgeIndex],
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
 ) -> Result<Option<(GateRoutingMode, Vec<GateRoutingLane>)>, RunError> {
     let mut lanes = Vec::<GateRoutingLane>::new();
     let mut seen_ratio = false;
@@ -1414,14 +1353,8 @@ fn gate_routing_for_group(
             continue;
         }
 
-        let Some((kind, weight)) = gate_weight_for_edge(
-            compiled,
-            state,
-            compiled_edge,
-            runtime,
-            expression_cache,
-            runtime_variables,
-        )?
+        let Some((kind, weight)) =
+            gate_weight_for_edge(compiled, state, *edge_id, compiled_edge, runtime_variables)?
         else {
             continue;
         };
@@ -1470,10 +1403,9 @@ fn gate_routing_for_group(
 fn gate_weight_for_edge(
     compiled: &CompiledScenario,
     state: &EngineState,
+    edge: EdgeIndex,
     compiled_edge: &CompiledEdge,
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
 ) -> Result<Option<(GateWeightKind, f64)>, RunError> {
     let (_, transfer) = required_resource(compiled_edge)?;
     match transfer {
@@ -1489,8 +1421,8 @@ fn gate_weight_for_edge(
                 .is_finite()
                 .then_some((GateWeightKind::Percentage, canonicalize_float(weight))))
         }
-        CompiledTransfer::MetricScaled { metric, factor } => {
-            let weight = metric_value(compiled, state, metric) * *factor;
+        CompiledTransfer::MetricScaled { node, factor } => {
+            let weight = canonicalize_float(state.node_values[node.value()]) * *factor;
             Ok(weight.is_finite().then_some((GateWeightKind::Chance, canonicalize_float(weight))))
         }
         CompiledTransfer::Expression => {
@@ -1498,10 +1430,9 @@ fn gate_weight_for_edge(
             let requested = transfer_request(
                 compiled,
                 state,
+                edge,
                 compiled_edge,
                 from_value,
-                runtime,
-                expression_cache,
                 runtime_variables,
             )?;
             Ok(requested
@@ -1518,9 +1449,7 @@ fn plan_edge_transfer_any(
     state: &EngineState,
     edge: EdgeIndex,
     compiled_edge: &CompiledEdge,
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
     from_value_override: Option<f64>,
 ) -> Result<Option<EdgeTransferPlan>, RunError> {
     let (resource, _) = required_resource(compiled_edge)?;
@@ -1532,15 +1461,8 @@ fn plan_edge_transfer_any(
 
     let from_value =
         canonicalize_float(from_value_override.unwrap_or(state.node_values[from_index]).max(0.0));
-    let requested = transfer_request(
-        compiled,
-        state,
-        compiled_edge,
-        from_value,
-        runtime,
-        expression_cache,
-        runtime_variables,
-    )?;
+    let requested =
+        transfer_request(compiled, state, edge, compiled_edge, from_value, runtime_variables)?;
     let transfer = clamp_transfer_amount(resource.token_size(), from_value, requested);
     if transfer <= 0.0 {
         return Ok(None);
@@ -1555,9 +1477,7 @@ fn plan_edge_transfer_all(
     state: &EngineState,
     edge: EdgeIndex,
     compiled_edge: &CompiledEdge,
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
     from_value_override: Option<f64>,
 ) -> Result<Option<EdgeTransferPlan>, RunError> {
     let (resource, _) = required_resource(compiled_edge)?;
@@ -1569,15 +1489,8 @@ fn plan_edge_transfer_all(
 
     let from_value =
         canonicalize_float(from_value_override.unwrap_or(state.node_values[from_index]).max(0.0));
-    let requested = transfer_request(
-        compiled,
-        state,
-        compiled_edge,
-        from_value,
-        runtime,
-        expression_cache,
-        runtime_variables,
-    )?;
+    let requested =
+        transfer_request(compiled, state, edge, compiled_edge, from_value, runtime_variables)?;
     let transfer = quantize_requested_amount(resource.token_size(), requested);
     if transfer <= 0.0 {
         return Ok(None);
@@ -1699,9 +1612,7 @@ fn node_mode(node: &CompiledNode) -> Option<&NodeModeConfig> {
 fn apply_state_connections(
     compiled: &CompiledScenario,
     state: &mut EngineState,
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
 ) -> Result<(), RunError> {
     let modifiers = compiled.routing().node_modifiers();
     if modifiers.is_empty() {
@@ -1711,7 +1622,6 @@ fn apply_state_connections(
 
     for edge in modifiers {
         let compiled_edge = compiled.edge_at(*edge);
-        let edge_id = compiled_edge.id();
         let from_index = compiled_edge.source_index();
         let to_index = compiled_edge.target_index();
 
@@ -1719,21 +1629,16 @@ fn apply_state_connections(
         if !source_state.is_finite() || source_state == 0.0 {
             continue;
         }
-        let target_state = state.node_values[to_index];
-
-        let Some(delta) = evaluate_state_formula_delta(
-            compiled,
-            state,
-            edge_id,
-            source_state,
-            target_state,
-            runtime,
-            expression_cache,
-            runtime_variables,
-        )?
-        else {
-            continue;
-        };
+        let delta = evaluate_formula(
+            compiled.expressions().state(*edge),
+            &FormulaScope {
+                state,
+                variables: runtime_variables,
+                origin: source_state,
+                destination: state.node_values[to_index],
+            },
+            || format!("edges.{}.connection.state.formula", compiled_edge.id()),
+        )?;
 
         let effect = canonicalize_float(delta * source_state);
         if effect == 0.0 {
@@ -1758,11 +1663,10 @@ fn apply_state_connections(
 fn transfer_request(
     compiled: &CompiledScenario,
     state: &EngineState,
+    edge: EdgeIndex,
     compiled_edge: &CompiledEdge,
     from_value: f64,
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
+    runtime_variables: &[Option<f64>],
 ) -> Result<f64, RunError> {
     let (_, transfer) = required_resource(compiled_edge)?;
     let requested = match transfer {
@@ -1771,42 +1675,19 @@ fn transfer_request(
             from_value * (*numerator as f64 / denominator.get() as f64)
         }
         CompiledTransfer::Remaining => from_value,
-        CompiledTransfer::MetricScaled { metric, factor } => {
-            metric_value(compiled, state, metric) * *factor
+        CompiledTransfer::MetricScaled { node, factor } => {
+            canonicalize_float(state.node_values[node.value()]) * *factor
         }
-        CompiledTransfer::Expression => {
-            let Some(compiled_expression) =
-                expression_cache.transfer_expression(compiled_edge.id())
-            else {
-                return Err(RunError::InvalidRunConfig {
-                    name: format!("edges.{}.transfer.expression.formula", compiled_edge.id()),
-                    reason: "expression was not compiled".to_string(),
-                });
-            };
-
-            let step = state.step as f64;
-            let to_value =
-                Some(canonicalize_float(state.node_values[compiled_edge.target_index()]));
-
-            evaluate_compiled_formula(
-                runtime,
-                compiled_expression,
-                runtime_variables,
-                || format!("edges.{}.transfer.expression.formula", compiled_edge.id()),
-                &FormulaBindings {
-                    state,
-                    step: canonicalize_float(step),
-                    nodes: canonicalize_float(compiled.node_count() as f64),
-                    next_step: canonicalize_float(step + 1.0),
-                    from: Some(canonicalize_float(from_value)),
-                    to: to_value,
-                    source: None,
-                    target: None,
-                    available: Some(canonicalize_float(from_value.max(0.0))),
-                    s: None,
-                },
-            )?
-        }
+        CompiledTransfer::Expression => evaluate_formula(
+            compiled.expressions().transfer(edge),
+            &FormulaScope {
+                state,
+                variables: runtime_variables,
+                origin: from_value,
+                destination: state.node_values[compiled_edge.target_index()],
+            },
+            || format!("edges.{}.transfer.expression.formula", compiled_edge.id()),
+        )?,
     };
 
     Ok(canonicalize_float(requested))
@@ -1840,108 +1721,54 @@ fn quantize_requested_amount(token_size: NonZeroU64, requested: f64) -> f64 {
     canonicalize_float(transferable_tokens * token_size)
 }
 
+/// Everything one formula evaluation can read.
 #[derive(Debug, Clone, Copy)]
-struct FormulaBindings<'a> {
+struct FormulaScope<'a> {
     state: &'a EngineState,
-    step: f64,
-    nodes: f64,
-    next_step: f64,
-    from: Option<f64>,
-    to: Option<f64>,
-    source: Option<f64>,
-    target: Option<f64>,
-    available: Option<f64>,
-    s: Option<f64>,
+    variables: &'a [Option<f64>],
+    origin: f64,
+    destination: f64,
 }
 
-fn evaluate_compiled_formula(
-    runtime: &ExprRuntime,
-    expression: &CompiledExpr,
-    runtime_variables: &BTreeMap<String, f64>,
-    name: impl FnOnce() -> String,
-    bindings: &FormulaBindings<'_>,
+impl FormulaScope<'_> {
+    fn read(&self, input: &FormulaInput) -> Result<f64, ExprError> {
+        let value = match input {
+            FormulaInput::Origin => self.origin,
+            FormulaInput::Destination => self.destination,
+            FormulaInput::Available => self.origin.max(0.0),
+            FormulaInput::Step => self.state.step as f64,
+            FormulaInput::NextStep => self.state.step as f64 + 1.0,
+            FormulaInput::Nodes => self.state.node_values.len() as f64,
+            FormulaInput::Total => total_node_value(self.state),
+            FormulaInput::PositiveTotal => total_node_value(self.state).max(0.0),
+            FormulaInput::Variable { slot, name } => {
+                return slot
+                    .and_then(|slot| self.variables[slot])
+                    .ok_or_else(|| ExprError::UnknownVariable { name: name.clone() });
+            }
+        };
+        Ok(canonicalize_float(value))
+    }
+}
+
+fn evaluate_formula(
+    formula: Option<&CompiledExpr<FormulaInput>>,
+    scope: &FormulaScope<'_>,
+    name: impl Fn() -> String,
 ) -> Result<f64, RunError> {
-    let value = runtime
-        .evaluate_compiled_with_resolver(expression, |name| {
-            resolve_formula_variable(name, bindings, runtime_variables)
-        })
+    let formula = formula.ok_or_else(|| RunError::InvalidRunConfig {
+        name: name(),
+        reason: "expression was not compiled".to_string(),
+    })?;
+    let value = formula
+        .evaluate(|input| scope.read(input))
         .map_err(|error| formula_run_error(name(), error))?;
     Ok(canonicalize_float(value))
 }
 
-fn resolve_formula_variable(
-    name: &str,
-    bindings: &FormulaBindings<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
-) -> Option<f64> {
-    match name {
-        "from" => bindings.from.or_else(|| runtime_variables.get(name).copied()),
-        "to" => bindings.to.or_else(|| runtime_variables.get(name).copied()),
-        "source" => bindings.source.or_else(|| runtime_variables.get(name).copied()),
-        "target" => bindings.target.or_else(|| runtime_variables.get(name).copied()),
-        "available" => bindings.available.or_else(|| runtime_variables.get(name).copied()),
-        "S" => bindings.s.or_else(|| runtime_variables.get(name).copied()),
-        "step" => Some(bindings.step),
-        "total" => Some(canonicalize_float(total_node_value(bindings.state))),
-        "nodes" => Some(bindings.nodes),
-        "next_step" => Some(bindings.next_step),
-        "is_positive_total" => Some(canonicalize_float(total_node_value(bindings.state).max(0.0))),
-        _ => runtime_variables.get(name).copied(),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_state_formula_delta(
-    compiled: &CompiledScenario,
-    state: &EngineState,
-    edge_id: &EdgeId,
-    source_state: f64,
-    target_state: f64,
-    runtime: &ExprRuntime,
-    expression_cache: &ExpressionPlanRef<'_>,
-    runtime_variables: &BTreeMap<String, f64>,
-) -> Result<Option<f64>, RunError> {
-    let Some(compiled_expression) = expression_cache.state_expression(edge_id) else {
-        return Err(RunError::InvalidRunConfig {
-            name: format!("edges.{edge_id}.connection.state.formula"),
-            reason: "expression was not compiled".to_string(),
-        });
-    };
-    let step = state.step as f64;
-
-    evaluate_compiled_formula(
-        runtime,
-        compiled_expression,
-        runtime_variables,
-        || format!("edges.{edge_id}.connection.state.formula"),
-        &FormulaBindings {
-            state,
-            step: canonicalize_float(step),
-            nodes: canonicalize_float(compiled.node_count() as f64),
-            next_step: canonicalize_float(step + 1.0),
-            from: None,
-            to: None,
-            source: Some(canonicalize_float(source_state)),
-            target: Some(canonicalize_float(target_state)),
-            available: Some(canonicalize_float(source_state.max(0.0))),
-            s: Some(canonicalize_float(source_state)),
-        },
-    )
-    .map(Some)
-}
-
 fn refresh_metrics(compiled: &CompiledScenario, state: &mut EngineState) {
-    if state.metrics.is_empty() {
-        return;
-    }
-
-    let mut total = None;
-    for (slot, node) in compiled.tracked_metric_nodes().iter().enumerate() {
-        let value = match node {
-            Some(node) => state.node_values[node.value()],
-            None => *total.get_or_insert_with(|| total_node_value(state)),
-        };
-        state.metrics[slot] = canonicalize_float(value);
+    for (slot, node) in state.metrics.iter_mut().zip(compiled.tracked_metric_nodes()) {
+        *slot = canonicalize_float(state.node_values[node.value()]);
     }
 }
 
@@ -1958,15 +1785,7 @@ fn metric_node_index(compiled: &CompiledScenario, metric: &MetricKey) -> Option<
     compiled.metric_node_index(metric)
 }
 
-fn node_value(compiled: &CompiledScenario, state: &EngineState, node_id: &NodeId) -> f64 {
-    state.node_values[compiled.required_node_index(node_id)]
-}
-
-/// Resolves a metric for edge evaluation using live node values, not the end-of-step cache.
-///
-/// `state.metrics` is only refreshed via `refresh_metrics` after the step, so
-/// reading it mid-step would stale `MetricScaled` transfers and gate weights that
-/// depend on earlier edges in the same step.
+/// Reads a metric from live node values.
 fn metric_value(compiled: &CompiledScenario, state: &EngineState, metric: &MetricKey) -> f64 {
     if let Some(index) = metric_node_index(compiled, metric) {
         return canonicalize_float(state.node_values[index]);
@@ -1980,33 +1799,24 @@ fn metric_value(compiled: &CompiledScenario, state: &EngineState, metric: &Metri
 }
 
 fn end_conditions_met(compiled: &CompiledScenario, state: &EngineState) -> bool {
-    compiled.end_conditions().iter().any(|condition| end_condition_met(compiled, state, condition))
+    compiled.end_conditions().iter().any(|condition| end_condition_met(state, condition))
 }
 
-fn end_condition_met(
-    compiled: &CompiledScenario,
-    state: &EngineState,
-    condition: &EndConditionSpec,
-) -> bool {
+fn end_condition_met(state: &EngineState, condition: &EndCondition) -> bool {
+    let node_scaled = |node: &NodeIndex| to_scaled_i64(state.node_values[node.value()]);
+    let metric_scaled =
+        |node: &NodeIndex| to_scaled_i64(canonicalize_float(state.node_values[node.value()]));
     match condition {
-        EndConditionSpec::MaxSteps { steps } => state.step >= *steps,
-        EndConditionSpec::MetricAtLeast { metric, value_scaled } => {
-            to_scaled_i64(metric_value(compiled, state, metric)) >= *value_scaled
+        EndCondition::MaxSteps { steps } => state.step >= *steps,
+        EndCondition::MetricAtLeast { node, value_scaled } => metric_scaled(node) >= *value_scaled,
+        EndCondition::MetricAtMost { node, value_scaled } => metric_scaled(node) <= *value_scaled,
+        EndCondition::NodeAtLeast { node, value_scaled } => node_scaled(node) >= *value_scaled,
+        EndCondition::NodeAtMost { node, value_scaled } => node_scaled(node) <= *value_scaled,
+        EndCondition::Any(conditions) => {
+            conditions.iter().any(|nested| end_condition_met(state, nested))
         }
-        EndConditionSpec::MetricAtMost { metric, value_scaled } => {
-            to_scaled_i64(metric_value(compiled, state, metric)) <= *value_scaled
-        }
-        EndConditionSpec::NodeAtLeast { node_id, value_scaled } => {
-            to_scaled_i64(node_value(compiled, state, node_id)) >= *value_scaled
-        }
-        EndConditionSpec::NodeAtMost { node_id, value_scaled } => {
-            to_scaled_i64(node_value(compiled, state, node_id)) <= *value_scaled
-        }
-        EndConditionSpec::Any(conditions) => {
-            conditions.iter().any(|nested| end_condition_met(compiled, state, nested))
-        }
-        EndConditionSpec::All(conditions) => {
-            conditions.iter().all(|nested| end_condition_met(compiled, state, nested))
+        EndCondition::All(conditions) => {
+            conditions.iter().all(|nested| end_condition_met(state, nested))
         }
     }
 }

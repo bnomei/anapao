@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 use crate::error::SetupError;
 use crate::expr::ExprRuntime;
 use crate::plan::{
-    CompiledEdge, CompiledExpressions, CompiledNode, CompiledScenario, CompiledTransfer, EdgeIndex,
-    ExpressionSlots, MetricPlan, NodeIndex, PlanIndexes, PlanProjections, RoutingPlan,
+    checked_metric_node, CompiledEdge, CompiledExpressions, CompiledNode, CompiledScenario,
+    CompiledTransfer, EdgeIndex, ExpressionSlots, MetricPlan, NodeIndex, PlanIndexes,
+    PlanProjections, RoutingPlan,
 };
 use crate::types::{
     BatchConfig, BatchRunTemplate, ConnectionKind, ConnectionSpec, ConverterConfig, DelayConfig,
@@ -107,7 +108,10 @@ fn assemble_checked_scenario(scenario: Scenario) -> Result<CompiledScenario, Set
                     }
                     TransferSpec::Remaining => CompiledTransfer::Remaining,
                     TransferSpec::MetricScaled { metric, factor } => {
-                        CompiledTransfer::MetricScaled { metric: metric.clone(), factor: *factor }
+                        CompiledTransfer::MetricScaled {
+                            node: checked_metric_node(&node_ids, metric),
+                            factor: *factor,
+                        }
                     }
                     TransferSpec::Expression { .. } => CompiledTransfer::Expression,
                 };
@@ -161,12 +165,13 @@ fn assemble_checked_scenario(scenario: Scenario) -> Result<CompiledScenario, Set
         &node_index_by_id,
         &edge_index_by_id,
     );
-    let metrics = MetricPlan::from_spec(&source_spec, &node_index_by_id);
+    let metrics = MetricPlan::from_spec(&source_spec, &node_ids);
+    let expressions = CompiledExpressions::from_slots(expression_slots, &source_spec.variables);
     Ok(CompiledScenario::from_validated(
         source_spec,
         PlanProjections::new(node_ids, edge_ids, nodes, edges.into_boxed_slice()),
         PlanIndexes::new(node_index_by_id.clone(), edge_index_by_id.clone()),
-        CompiledExpressions::from_slots(expression_slots),
+        expressions,
         routing,
         metrics,
     ))

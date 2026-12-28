@@ -32,7 +32,7 @@ struct ExecutionPlan {
     routing: RoutingPlan,
     metrics: MetricPlan,
     variables: VariableRuntimeConfig,
-    end_conditions: Box<[EndConditionSpec]>,
+    end_conditions: Box<[EndCondition]>,
 }
 
 pub(crate) struct PlanProjections {
@@ -50,8 +50,42 @@ pub(crate) struct PlanIndexes {
 /// Expression ASTs retained in edge-index order by successful compilation.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CompiledExpressions {
-    transfer_by_edge: Box<[Option<CompiledExpr>]>,
-    state_by_edge: Box<[Option<CompiledExpr>]>,
+    transfer_by_edge: Box<[Option<CompiledExpr<FormulaInput>>]>,
+    state_by_edge: Box<[Option<CompiledExpr<FormulaInput>>]>,
+}
+
+/// What a formula variable reads while a step runs.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FormulaInput {
+    /// Value of the edge's source node: `from` in transfers, `source` and `S` in
+    /// state formulas.
+    Origin,
+    /// Value of the edge's target node: `to` in transfers, `target` in state formulas.
+    Destination,
+    Available,
+    Step,
+    NextStep,
+    Nodes,
+    Total,
+    PositiveTotal,
+    /// Scenario variable by position in the ordered source map; `None` marks a
+    /// name nothing defines, which fails once it is read.
+    Variable {
+        slot: Option<usize>,
+        name: String,
+    },
+}
+
+/// End condition whose metric and node references are resolved to positions.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EndCondition {
+    MaxSteps { steps: u64 },
+    MetricAtLeast { node: NodeIndex, value_scaled: i64 },
+    MetricAtMost { node: NodeIndex, value_scaled: i64 },
+    NodeAtLeast { node: NodeIndex, value_scaled: i64 },
+    NodeAtMost { node: NodeIndex, value_scaled: i64 },
+    Any(Box<[EndCondition]>),
+    All(Box<[EndCondition]>),
 }
 
 /// The two parse results associated with an edge while validation is assembling
@@ -98,9 +132,8 @@ pub(crate) struct RoutingPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MetricPlan {
     tracked: Box<[MetricKey]>,
-    /// Node behind each tracked metric; `None` reads the all-node total.
-    tracked_nodes: Box<[Option<NodeIndex>]>,
-    node_index_by_name: BTreeMap<String, NodeIndex>,
+    /// Node behind each tracked metric.
+    tracked_nodes: Box<[NodeIndex]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,7 +163,7 @@ pub(crate) enum CompiledTransfer {
     Fixed { amount: f64 },
     Fraction { numerator: u64, denominator: NonZeroU64 },
     Remaining,
-    MetricScaled { metric: MetricKey, factor: f64 },
+    MetricScaled { node: NodeIndex, factor: f64 },
     Expression,
 }
 
@@ -178,7 +211,11 @@ impl CompiledScenario {
         metrics: MetricPlan,
     ) -> Self {
         let variables = source_spec.variables.clone();
-        let end_conditions = source_spec.end_conditions.clone().into_boxed_slice();
+        let end_conditions = source_spec
+            .end_conditions
+            .iter()
+            .map(|condition| EndCondition::resolve(condition, &projections.node_ids))
+            .collect();
         Self(Arc::new(ExecutionPlan {
             source_spec,
             node_ids: projections.node_ids,
@@ -193,11 +230,6 @@ impl CompiledScenario {
             variables,
             end_conditions,
         }))
-    }
-
-    /// Returns a node index whose identity was already resolved by compilation.
-    pub(crate) fn required_node_index(&self, id: &NodeId) -> usize {
-        self.0.node_index_by_id[id].0
     }
 
     pub(crate) fn node_at(&self, index: usize) -> &CompiledNode {
@@ -225,14 +257,14 @@ impl CompiledScenario {
     }
 
     pub(crate) fn metric_node_index(&self, metric: &MetricKey) -> Option<usize> {
-        self.0.metrics.node_index_by_name.get(metric.as_str()).map(|index| index.0)
+        node_position(&self.0.node_ids, metric.as_str())
     }
 
     pub(crate) fn tracked_metrics(&self) -> &[MetricKey] {
         self.0.metrics.tracked()
     }
 
-    pub(crate) fn tracked_metric_nodes(&self) -> &[Option<NodeIndex>] {
+    pub(crate) fn tracked_metric_nodes(&self) -> &[NodeIndex] {
         &self.0.metrics.tracked_nodes
     }
 
@@ -240,7 +272,7 @@ impl CompiledScenario {
         &self.0.variables
     }
 
-    pub(crate) fn end_conditions(&self) -> &[crate::types::EndConditionSpec] {
+    pub(crate) fn end_conditions(&self) -> &[EndCondition] {
         &self.0.end_conditions
     }
 
@@ -307,21 +339,94 @@ impl EdgeIndex {
     }
 }
 
+fn node_position(node_ids: &[NodeId], name: &str) -> Option<usize> {
+    node_ids.binary_search_by(|node_id| node_id.as_str().cmp(name)).ok()
+}
+
+/// Resolves a metric that checked compilation already matched to a node.
+pub(crate) fn checked_metric_node(node_ids: &[NodeId], metric: &MetricKey) -> NodeIndex {
+    node_position(node_ids, metric.as_str()).map(NodeIndex).expect("checked metrics name a node")
+}
+
+impl EndCondition {
+    fn resolve(condition: &EndConditionSpec, node_ids: &[NodeId]) -> Self {
+        let node = |id: &NodeId| {
+            node_ids.binary_search(id).map(NodeIndex).expect("checked end conditions name a node")
+        };
+        let nested = |conditions: &[EndConditionSpec]| {
+            conditions.iter().map(|condition| Self::resolve(condition, node_ids)).collect()
+        };
+        match condition {
+            EndConditionSpec::MaxSteps { steps } => Self::MaxSteps { steps: *steps },
+            EndConditionSpec::MetricAtLeast { metric, value_scaled } => Self::MetricAtLeast {
+                node: checked_metric_node(node_ids, metric),
+                value_scaled: *value_scaled,
+            },
+            EndConditionSpec::MetricAtMost { metric, value_scaled } => Self::MetricAtMost {
+                node: checked_metric_node(node_ids, metric),
+                value_scaled: *value_scaled,
+            },
+            EndConditionSpec::NodeAtLeast { node_id, value_scaled } => {
+                Self::NodeAtLeast { node: node(node_id), value_scaled: *value_scaled }
+            }
+            EndConditionSpec::NodeAtMost { node_id, value_scaled } => {
+                Self::NodeAtMost { node: node(node_id), value_scaled: *value_scaled }
+            }
+            EndConditionSpec::Any(conditions) => Self::Any(nested(conditions)),
+            EndConditionSpec::All(conditions) => Self::All(nested(conditions)),
+        }
+    }
+}
+
 impl CompiledExpressions {
-    pub(crate) fn from_slots(slots: Vec<ExpressionSlots>) -> Self {
-        let (transfer, state): (Vec<_>, Vec<_>) =
-            slots.into_iter().map(|slot| (slot.transfer, slot.state)).unzip();
+    pub(crate) fn from_slots(
+        slots: Vec<ExpressionSlots>,
+        variables: &VariableRuntimeConfig,
+    ) -> Self {
+        let variable = |name: &str| FormulaInput::Variable {
+            slot: variables.sources.keys().position(|source| source == name),
+            name: name.to_string(),
+        };
+        let shared = |name: &str| match name {
+            "available" => FormulaInput::Available,
+            "step" => FormulaInput::Step,
+            "next_step" => FormulaInput::NextStep,
+            "nodes" => FormulaInput::Nodes,
+            "total" => FormulaInput::Total,
+            "is_positive_total" => FormulaInput::PositiveTotal,
+            _ => variable(name),
+        };
+        let transfer_input = |name: &str| match name {
+            "from" => FormulaInput::Origin,
+            "to" => FormulaInput::Destination,
+            _ => shared(name),
+        };
+        let state_input = |name: &str| match name {
+            "source" | "S" => FormulaInput::Origin,
+            "target" => FormulaInput::Destination,
+            _ => shared(name),
+        };
+
+        let (transfer, state): (Vec<_>, Vec<_>) = slots
+            .into_iter()
+            .map(|slot| {
+                (
+                    slot.transfer.map(|formula| formula.bind(transfer_input)),
+                    slot.state.map(|formula| formula.bind(state_input)),
+                )
+            })
+            .unzip();
         Self {
             transfer_by_edge: transfer.into_boxed_slice(),
             state_by_edge: state.into_boxed_slice(),
         }
     }
 
-    pub(crate) fn transfer(&self, edge: EdgeIndex) -> Option<&CompiledExpr> {
+    pub(crate) fn transfer(&self, edge: EdgeIndex) -> Option<&CompiledExpr<FormulaInput>> {
         self.transfer_by_edge.get(edge.value()).and_then(Option::as_ref)
     }
 
-    pub(crate) fn state(&self, edge: EdgeIndex) -> Option<&CompiledExpr> {
+    pub(crate) fn state(&self, edge: EdgeIndex) -> Option<&CompiledExpr<FormulaInput>> {
         self.state_by_edge.get(edge.value()).and_then(Option::as_ref)
     }
 }
@@ -421,22 +526,14 @@ impl RoutingPlan {
 }
 
 impl MetricPlan {
-    pub(crate) fn from_spec(
-        spec: &ScenarioSpec,
-        node_index_by_id: &BTreeMap<NodeId, NodeIndex>,
-    ) -> Self {
-        let node_index_by_name: BTreeMap<String, NodeIndex> = node_index_by_id
-            .iter()
-            .map(|(node_id, index)| (node_id.as_str().to_string(), *index))
-            .collect();
+    pub(crate) fn from_spec(spec: &ScenarioSpec, node_ids: &[NodeId]) -> Self {
         Self {
             tracked: spec.tracked_metrics.iter().cloned().collect(),
             tracked_nodes: spec
                 .tracked_metrics
                 .iter()
-                .map(|metric| node_index_by_name.get(metric.as_str()).copied())
+                .map(|metric| checked_metric_node(node_ids, metric))
                 .collect(),
-            node_index_by_name,
         }
     }
 

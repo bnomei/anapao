@@ -5,7 +5,9 @@
 //! results and division by zero are hard errors rather than silent NaNs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
+use smallvec::SmallVec;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -37,8 +39,27 @@ pub struct ExprRuntime;
 
 #[derive(Debug, Clone, PartialEq)]
 /// Compiled expression AST for repeated deterministic evaluation.
-pub(crate) struct CompiledExpr {
-    ast: Expr,
+///
+/// Parsing leaves variables as names; [`CompiledExpr::bind`] replaces them with
+/// inputs a caller can read without comparing strings.
+pub(crate) struct CompiledExpr<V = String> {
+    ast: Expr<V>,
+}
+
+impl CompiledExpr {
+    pub(crate) fn bind<V>(&self, mut input: impl FnMut(&str) -> V) -> CompiledExpr<V> {
+        CompiledExpr { ast: self.ast.bind(&mut input) }
+    }
+}
+
+impl<V> CompiledExpr<V> {
+    /// Evaluates the expression, reading each variable through `resolve`.
+    pub(crate) fn evaluate(
+        &self,
+        mut resolve: impl FnMut(&V) -> Result<f64, ExprError>,
+    ) -> Result<f64, ExprError> {
+        eval_node(&self.ast, &mut resolve)
+    }
 }
 
 impl ExprRuntime {
@@ -53,8 +74,7 @@ impl ExprRuntime {
         expression: &str,
         variables: &BTreeMap<String, f64>,
     ) -> Result<f64, ExprError> {
-        let compiled = self.compile(expression)?;
-        self.evaluate_compiled(&compiled, variables)
+        self.compile(expression)?.evaluate(|name| named_value(variables, name))
     }
 
     /// Parses an expression once for reuse across repeated evaluations.
@@ -66,27 +86,6 @@ impl ExprRuntime {
 
         let ast = Parser::new(trimmed)?.parse()?;
         Ok(CompiledExpr { ast })
-    }
-
-    /// Evaluates a precompiled expression against a variable map.
-    pub(crate) fn evaluate_compiled(
-        &self,
-        expression: &CompiledExpr,
-        variables: &BTreeMap<String, f64>,
-    ) -> Result<f64, ExprError> {
-        eval_node(&expression.ast, variables)
-    }
-
-    /// Evaluates a precompiled expression using a variable resolver closure.
-    pub(crate) fn evaluate_compiled_with_resolver<F>(
-        &self,
-        expression: &CompiledExpr,
-        mut resolve: F,
-    ) -> Result<f64, ExprError>
-    where
-        F: FnMut(&str) -> Option<f64>,
-    {
-        eval_node_with_resolver(&expression.ast, &mut resolve)
     }
 
     /// Evaluates a dependency graph of named expressions.
@@ -122,7 +121,7 @@ impl ExprRuntime {
                 }
 
                 let ast = parsed.get(&key).expect("pending keys always parsed");
-                let value = eval_node(ast, &values)?;
+                let value = eval_node(ast, &mut |name| named_value(&values, name))?;
                 values.insert(key.clone(), value);
                 pending.remove(&key);
                 progressed = true;
@@ -140,12 +139,99 @@ impl ExprRuntime {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Expr {
+enum Expr<V = String> {
     Number(f64),
-    Variable(String),
-    Unary { op: UnaryOp, value: Box<Expr> },
-    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
-    Call { name: String, args: Vec<Expr> },
+    Variable(V),
+    Unary { op: UnaryOp, value: Box<Expr<V>> },
+    Binary { op: BinaryOp, left: Box<Expr<V>>, right: Box<Expr<V>> },
+    Call { name: Function, args: Vec<Expr<V>> },
+}
+
+impl Expr {
+    fn bind<V>(&self, input: &mut impl FnMut(&str) -> V) -> Expr<V> {
+        match self {
+            Expr::Number(value) => Expr::Number(*value),
+            Expr::Variable(name) => Expr::Variable(input(name)),
+            Expr::Unary { op, value } => {
+                Expr::Unary { op: *op, value: Box::new(value.bind(input)) }
+            }
+            Expr::Binary { op, left, right } => Expr::Binary {
+                op: *op,
+                left: Box::new(left.bind(input)),
+                right: Box::new(right.bind(input)),
+            },
+            Expr::Call { name, args } => Expr::Call {
+                name: name.clone(),
+                args: args.iter().map(|arg| arg.bind(input)).collect(),
+            },
+        }
+    }
+}
+
+/// Called function, resolved while parsing. Unknown names stay valid until they
+/// are evaluated, after their arguments.
+#[derive(Clone, PartialEq)]
+enum Function {
+    Log,
+    Ln,
+    Exp,
+    Abs,
+    Floor,
+    Ceil,
+    Round,
+    Sqrt,
+    Mod,
+    Min,
+    Max,
+    Pow,
+    Clamp,
+    Unknown(String),
+}
+
+impl Function {
+    fn from_name(name: String) -> Self {
+        match name.as_str() {
+            "log" => Self::Log,
+            "ln" => Self::Ln,
+            "exp" => Self::Exp,
+            "abs" => Self::Abs,
+            "floor" => Self::Floor,
+            "ceil" => Self::Ceil,
+            "round" => Self::Round,
+            "sqrt" => Self::Sqrt,
+            "mod" => Self::Mod,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "pow" => Self::Pow,
+            "clamp" => Self::Clamp,
+            _ => Self::Unknown(name),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Log => "log",
+            Self::Ln => "ln",
+            Self::Exp => "exp",
+            Self::Abs => "abs",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Round => "round",
+            Self::Sqrt => "sqrt",
+            Self::Mod => "mod",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Pow => "pow",
+            Self::Clamp => "clamp",
+            Self::Unknown(name) => name,
+        }
+    }
+}
+
+impl fmt::Debug for Function {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.name(), f)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,7 +568,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect(Token::RParen)?;
-                    Ok(Expr::Call { name, args })
+                    Ok(Expr::Call { name: Function::from_name(name), args })
                 } else {
                     Ok(Expr::Variable(name))
                 }
@@ -517,75 +603,27 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn eval_node(expr: &Expr, variables: &BTreeMap<String, f64>) -> Result<f64, ExprError> {
-    let value = match expr {
-        Expr::Number(value) => *value,
-        Expr::Variable(name) => {
-            *variables.get(name).ok_or_else(|| ExprError::UnknownVariable { name: name.clone() })?
-        }
-        Expr::Unary { op, value } => {
-            let inner = eval_node(value, variables)?;
-            match op {
-                UnaryOp::Plus => inner,
-                UnaryOp::Minus => -inner,
-            }
-        }
-        Expr::Binary { op, left, right } => {
-            let lhs = eval_node(left, variables)?;
-            let rhs = eval_node(right, variables)?;
-            match op {
-                BinaryOp::Add => lhs + rhs,
-                BinaryOp::Sub => lhs - rhs,
-                BinaryOp::Mul => lhs * rhs,
-                BinaryOp::Div => {
-                    if rhs == 0.0 {
-                        return Err(ExprError::DivisionByZero);
-                    }
-                    lhs / rhs
-                }
-                BinaryOp::Mod => {
-                    if rhs == 0.0 {
-                        return Err(ExprError::DivisionByZero);
-                    }
-                    lhs % rhs
-                }
-                BinaryOp::Greater => bool_to_f64(lhs > rhs),
-                BinaryOp::GreaterEqual => bool_to_f64(lhs >= rhs),
-                BinaryOp::Less => bool_to_f64(lhs < rhs),
-                BinaryOp::LessEqual => bool_to_f64(lhs <= rhs),
-                BinaryOp::Equal => bool_to_f64(lhs == rhs),
-                BinaryOp::NotEqual => bool_to_f64(lhs != rhs),
-            }
-        }
-        Expr::Call { name, args } => eval_call(name, args, variables)?,
-    };
-
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(ExprError::NonFiniteResult)
-    }
+fn named_value(variables: &BTreeMap<String, f64>, name: &String) -> Result<f64, ExprError> {
+    variables.get(name).copied().ok_or_else(|| ExprError::UnknownVariable { name: name.clone() })
 }
 
-fn eval_node_with_resolver<F>(expr: &Expr, resolve: &mut F) -> Result<f64, ExprError>
+fn eval_node<V, F>(expr: &Expr<V>, resolve: &mut F) -> Result<f64, ExprError>
 where
-    F: FnMut(&str) -> Option<f64>,
+    F: FnMut(&V) -> Result<f64, ExprError>,
 {
     let value = match expr {
         Expr::Number(value) => *value,
-        Expr::Variable(name) => {
-            resolve(name).ok_or_else(|| ExprError::UnknownVariable { name: name.clone() })?
-        }
+        Expr::Variable(variable) => resolve(variable)?,
         Expr::Unary { op, value } => {
-            let inner = eval_node_with_resolver(value, resolve)?;
+            let inner = eval_node(value, resolve)?;
             match op {
                 UnaryOp::Plus => inner,
                 UnaryOp::Minus => -inner,
             }
         }
         Expr::Binary { op, left, right } => {
-            let lhs = eval_node_with_resolver(left, resolve)?;
-            let rhs = eval_node_with_resolver(right, resolve)?;
+            let lhs = eval_node(left, resolve)?;
+            let rhs = eval_node(right, resolve)?;
             match op {
                 BinaryOp::Add => lhs + rhs,
                 BinaryOp::Sub => lhs - rhs,
@@ -610,7 +648,7 @@ where
                 BinaryOp::NotEqual => bool_to_f64(lhs != rhs),
             }
         }
-        Expr::Call { name, args } => eval_call_with_resolver(name, args, resolve)?,
+        Expr::Call { name, args } => eval_call(name, args, resolve)?,
     };
 
     if value.is_finite() {
@@ -620,61 +658,37 @@ where
     }
 }
 
-fn eval_call(
-    name: &str,
-    args: &[Expr],
-    variables: &BTreeMap<String, f64>,
-) -> Result<f64, ExprError> {
-    let evaluated =
-        args.iter().map(|arg| eval_node(arg, variables)).collect::<Result<Vec<_>, _>>()?;
-
-    match name {
-        "log" => log_fn(&evaluated),
-        "ln" => unary("ln", &evaluated, f64::ln),
-        "exp" => unary("exp", &evaluated, f64::exp),
-        "abs" => unary("abs", &evaluated, f64::abs),
-        "floor" => unary("floor", &evaluated, f64::floor),
-        "ceil" => unary("ceil", &evaluated, f64::ceil),
-        "round" => unary("round", &evaluated, f64::round),
-        "sqrt" => unary("sqrt", &evaluated, f64::sqrt),
-        "mod" => modulo("mod", &evaluated),
-        "min" => binary("min", &evaluated, f64::min),
-        "max" => binary("max", &evaluated, f64::max),
-        "pow" => binary("pow", &evaluated, f64::powf),
-        // `f64::clamp` panics if min > max; normalize so inverted expr args never panic.
-        "clamp" => ternary("clamp", &evaluated, |value, a, b| value.clamp(a.min(b), a.max(b))),
-        _ => Err(ExprError::UnknownFunction { name: name.to_string() }),
-    }
-}
-
-fn eval_call_with_resolver<F>(name: &str, args: &[Expr], resolve: &mut F) -> Result<f64, ExprError>
+fn eval_call<V, F>(name: &Function, args: &[Expr<V>], resolve: &mut F) -> Result<f64, ExprError>
 where
-    F: FnMut(&str) -> Option<f64>,
+    F: FnMut(&V) -> Result<f64, ExprError>,
 {
     let evaluated = args
         .iter()
-        .map(|arg| eval_node_with_resolver(arg, resolve))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|arg| eval_node(arg, resolve))
+        .collect::<Result<SmallVec<[f64; 4]>, _>>()?;
 
     match name {
-        "log" => log_fn(&evaluated),
-        "ln" => unary("ln", &evaluated, f64::ln),
-        "exp" => unary("exp", &evaluated, f64::exp),
-        "abs" => unary("abs", &evaluated, f64::abs),
-        "floor" => unary("floor", &evaluated, f64::floor),
-        "ceil" => unary("ceil", &evaluated, f64::ceil),
-        "round" => unary("round", &evaluated, f64::round),
-        "sqrt" => unary("sqrt", &evaluated, f64::sqrt),
-        "mod" => modulo("mod", &evaluated),
-        "min" => binary("min", &evaluated, f64::min),
-        "max" => binary("max", &evaluated, f64::max),
-        "pow" => binary("pow", &evaluated, f64::powf),
-        "clamp" => ternary("clamp", &evaluated, |value, a, b| value.clamp(a.min(b), a.max(b))),
-        _ => Err(ExprError::UnknownFunction { name: name.to_string() }),
+        Function::Log => log_fn(&evaluated),
+        Function::Ln => unary("ln", &evaluated, f64::ln),
+        Function::Exp => unary("exp", &evaluated, f64::exp),
+        Function::Abs => unary("abs", &evaluated, f64::abs),
+        Function::Floor => unary("floor", &evaluated, f64::floor),
+        Function::Ceil => unary("ceil", &evaluated, f64::ceil),
+        Function::Round => unary("round", &evaluated, f64::round),
+        Function::Sqrt => unary("sqrt", &evaluated, f64::sqrt),
+        Function::Mod => modulo("mod", &evaluated),
+        Function::Min => binary("min", &evaluated, f64::min),
+        Function::Max => binary("max", &evaluated, f64::max),
+        Function::Pow => binary("pow", &evaluated, f64::powf),
+        // `f64::clamp` panics if min > max; normalize so inverted expr args never panic.
+        Function::Clamp => {
+            ternary("clamp", &evaluated, |value, a, b| value.clamp(a.min(b), a.max(b)))
+        }
+        Function::Unknown(name) => Err(ExprError::UnknownFunction { name: name.clone() }),
     }
 }
 
-fn unary(name: &str, args: &[f64], f: fn(f64) -> f64) -> Result<f64, ExprError> {
+fn unary(name: &str, args: &[f64], f: impl FnOnce(f64) -> f64) -> Result<f64, ExprError> {
     if args.len() != 1 {
         return Err(ExprError::FunctionArity {
             name: name.to_string(),
@@ -685,7 +699,7 @@ fn unary(name: &str, args: &[f64], f: fn(f64) -> f64) -> Result<f64, ExprError> 
     Ok(f(args[0]))
 }
 
-fn binary(name: &str, args: &[f64], f: fn(f64, f64) -> f64) -> Result<f64, ExprError> {
+fn binary(name: &str, args: &[f64], f: impl FnOnce(f64, f64) -> f64) -> Result<f64, ExprError> {
     if args.len() != 2 {
         return Err(ExprError::FunctionArity {
             name: name.to_string(),
@@ -696,7 +710,11 @@ fn binary(name: &str, args: &[f64], f: fn(f64, f64) -> f64) -> Result<f64, ExprE
     Ok(f(args[0], args[1]))
 }
 
-fn ternary(name: &str, args: &[f64], f: fn(f64, f64, f64) -> f64) -> Result<f64, ExprError> {
+fn ternary(
+    name: &str,
+    args: &[f64],
+    f: impl FnOnce(f64, f64, f64) -> f64,
+) -> Result<f64, ExprError> {
     if args.len() != 3 {
         return Err(ExprError::FunctionArity {
             name: name.to_string(),
@@ -764,7 +782,27 @@ fn collect_variable_refs(expr: &Expr, out: &mut BTreeSet<String>) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{ExprError, ExprRuntime};
+    use super::{named_value, CompiledExpr, ExprError, ExprRuntime};
+
+    impl ExprRuntime {
+        fn evaluate_compiled(
+            &self,
+            expression: &CompiledExpr,
+            variables: &BTreeMap<String, f64>,
+        ) -> Result<f64, ExprError> {
+            expression.evaluate(|name| named_value(variables, name))
+        }
+
+        fn evaluate_compiled_with_resolver(
+            &self,
+            expression: &CompiledExpr,
+            mut resolve: impl FnMut(&str) -> Option<f64>,
+        ) -> Result<f64, ExprError> {
+            expression.evaluate(|name| {
+                resolve(name).ok_or_else(|| ExprError::UnknownVariable { name: name.clone() })
+            })
+        }
+    }
 
     #[test]
     fn evaluate_supports_whitelisted_math_functions_deterministically() {
