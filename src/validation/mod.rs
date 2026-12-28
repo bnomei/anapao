@@ -6,25 +6,25 @@
 //! batch configs are checked separately so execution never starts with zero step
 //! budgets or empty capture strides.
 
-use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroU64;
+use std::sync::LazyLock;
 
 use crate::error::SetupError;
-use crate::expr::ExprRuntime;
+use crate::expr::{CompiledExpr, ExprRuntime};
 use crate::plan::{
-    checked_metric_node, CompiledEdge, CompiledExpressions, CompiledNode, CompiledScenario,
-    CompiledTransfer, ExpressionSlots, MetricPlan, PlanProjections, RoutingPlan,
+    node_position, CheckedGraph, CompiledEdge, CompiledExpressions, CompiledScenario, EdgeIndex,
+    FormulaNames, NodeIndex,
 };
 use crate::types::{
     BatchConfig, BatchRunTemplate, ConnectionKind, ConnectionSpec, ConverterConfig, DelayConfig,
-    DelayNodeConfig, DrainConfig, EdgeId, EdgeSpec, EndConditionSpec, MetricKey, MixedGateConfig,
+    DelayNodeConfig, DrainConfig, EdgeId, EdgeSpec, EndConditionSpec, MixedGateConfig,
     NodeBehavior, NodeConfig, NodeId, NodeKind, NodeSpec, PoolConfig, QueueConfig, QueueNodeConfig,
-    RegisterConfig, ResourceConnection, ResourceConnectionConfig, RunConfig, Scenario,
-    ScenarioEdge, ScenarioNode, ScenarioSpec, SortingGateConfig, StateConnection,
-    StateConnectionRole, StateConnectionTarget, StateTarget, TraderConfig, TransferSpec,
-    TriggerGateConfig, ValidatedExpressions, VariableSourceSpec,
+    RegisterConfig, ResourceConnection, RunConfig, Scenario, ScenarioEdge, ScenarioNode,
+    ScenarioSpec, SortingGateConfig, StateConnection, StateConnectionConfig, StateConnectionRole,
+    StateConnectionTarget, StateTarget, TraderConfig, TransferSpec, TriggerGateConfig,
+    ValidatedExpressions, VariableSourceSpec,
 };
-
-use std::num::NonZeroU64;
 
 /// Validates structural invariants and builds deterministic iteration indexes.
 ///
@@ -37,118 +37,82 @@ pub(crate) fn compile_scenario(spec: &ScenarioSpec) -> Result<CompiledScenario, 
 }
 
 fn compile_scenario_owned(spec: ScenarioSpec) -> Result<CompiledScenario, SetupError> {
-    assemble_checked_scenario(check_scenario(spec)?)
+    let names = FormulaNames::new(&spec.variables);
+    let graph = check_graph(&spec, |name| names.transfer(name), |name| names.state(name))?;
+    Ok(CompiledScenario::from_checked(spec, graph))
 }
 
-fn validate_edge_references(spec: &ScenarioSpec) -> Result<(), SetupError> {
+/// Resolves every edge's endpoints to positions in the sorted `node_ids`.
+fn resolve_endpoints(
+    spec: &ScenarioSpec,
+    node_ids: &[&NodeId],
+) -> Result<Vec<CompiledEdge>, SetupError> {
+    let resolve = |edge_id: &EdgeId, end: &str, node_id: &NodeId| {
+        node_ids.binary_search(&node_id).map(NodeIndex::new).map_err(|_| {
+            SetupError::InvalidGraphReference {
+                graph: format!("scenario[{}].nodes", spec.id),
+                reference: with_available_ids_hint(
+                    format!("edges.{edge_id}.{end} references missing nodes.{node_id}"),
+                    "node IDs",
+                    available_node_ids(spec),
+                ),
+            }
+        })
+    };
+    let mut edges = Vec::with_capacity(spec.edges.len());
     for (edge_id, edge) in &spec.edges {
-        if !spec.nodes.contains_key(&edge.from) {
-            return Err(SetupError::InvalidGraphReference {
-                graph: format!("scenario[{}].nodes", spec.id),
-                reference: with_available_ids_hint(
-                    format!("edges.{edge_id}.from references missing nodes.{}", edge.from),
-                    "node IDs",
-                    available_node_ids(spec),
-                ),
-            });
-        }
-        if !spec.nodes.contains_key(&edge.to) {
-            return Err(SetupError::InvalidGraphReference {
-                graph: format!("scenario[{}].nodes", spec.id),
-                reference: with_available_ids_hint(
-                    format!("edges.{edge_id}.to references missing nodes.{}", edge.to),
-                    "node IDs",
-                    available_node_ids(spec),
-                ),
-            });
-        }
+        edges.push(CompiledEdge {
+            source: resolve(edge_id, "from", &edge.from)?,
+            target: resolve(edge_id, "to", &edge.to)?,
+        });
     }
-
-    Ok(())
+    Ok(edges)
 }
 
 fn assemble_checked_scenario(scenario: Scenario) -> Result<CompiledScenario, SetupError> {
-    let (source_spec, checked_nodes, checked_edges, mut validated_expressions) =
-        scenario.into_parts();
-    let (node_ids, nodes): (Vec<_>, Vec<_>) =
-        checked_nodes.into_iter().map(|(id, node)| (id, CompiledNode::new(node))).unzip();
-    let (edge_ids, checked_edges): (Vec<_>, Vec<_>) = checked_edges.into_iter().unzip();
-
-    let mut expression_slots = Vec::with_capacity(edge_ids.len());
-    let mut transfers = Vec::with_capacity(edge_ids.len());
-    let mut edges = Vec::with_capacity(edge_ids.len());
-    for (id, edge) in edge_ids.iter().zip(&checked_edges) {
-        let (transfer, transfer_expression) = match edge.connection() {
-            ConnectionSpec::Resource(_) => {
-                let transfer = match edge.transfer() {
-                    TransferSpec::Fixed { amount } => CompiledTransfer::Fixed { amount: *amount },
-                    TransferSpec::Fraction { numerator, denominator } => {
-                        let denominator = NonZeroU64::new(*denominator).ok_or_else(|| {
-                            SetupError::InvalidParameter {
-                                name: format!("edges.{id}.transfer.fraction.denominator"),
-                                reason: "must be greater than 0".into(),
-                            }
-                        })?;
-                        CompiledTransfer::Fraction { numerator: *numerator, denominator }
-                    }
-                    TransferSpec::Remaining => CompiledTransfer::Remaining,
-                    TransferSpec::MetricScaled { metric, factor } => {
-                        CompiledTransfer::MetricScaled {
-                            node: checked_metric_node(&node_ids, metric),
-                            factor: *factor,
-                        }
-                    }
-                    TransferSpec::Expression { .. } => CompiledTransfer::Expression,
-                };
-                let expression = if matches!(transfer, CompiledTransfer::Expression) {
-                    Some(
-                        validated_expressions
-                            .transfer
-                            .remove(id)
-                            .ok_or_else(|| missing_expression(id, "transfer.expression.formula"))?,
-                    )
-                } else {
-                    None
-                };
-                (Some(transfer), expression)
+    let (spec, checked_nodes, checked_edges, mut formulas) = scenario.into_parts();
+    let names = FormulaNames::new(&spec.variables);
+    let mut expressions = CompiledExpressions::new();
+    for (index, (id, edge)) in checked_edges.iter().enumerate() {
+        match edge.connection() {
+            ConnectionSpec::Resource(_)
+                if matches!(edge.transfer(), TransferSpec::Expression { .. }) =>
+            {
+                let formula = formulas
+                    .transfer
+                    .remove(id)
+                    .ok_or_else(|| missing_expression(id, "transfer.expression.formula"))?
+                    .bind(|name| names.transfer(name));
+                expressions.push_transfer(EdgeIndex::new(index), formula);
             }
-            ConnectionSpec::State(_) => (None, None),
-        };
-        let state_expression = match edge.connection() {
             ConnectionSpec::State(state)
                 if matches!(state.role(), StateConnectionRole::Modifier) =>
             {
-                Some(
-                    validated_expressions
-                        .state
-                        .remove(id)
-                        .ok_or_else(|| missing_expression(id, "connection.state.formula"))?,
-                )
+                let formula = formulas
+                    .state
+                    .remove(id)
+                    .ok_or_else(|| missing_expression(id, "connection.state.formula"))?
+                    .bind(|name| names.state(name));
+                expressions.push_state(EdgeIndex::new(index), formula);
             }
-            ConnectionSpec::Resource(_) | ConnectionSpec::State(_) => None,
-        };
-        expression_slots
-            .push(ExpressionSlots { transfer: transfer_expression, state: state_expression });
-        transfers.push(transfer);
-        edges.push(CompiledEdge::resolve(edge, &node_ids));
+            ConnectionSpec::Resource(_) | ConnectionSpec::State(_) => {}
+        }
     }
-    if !validated_expressions.transfer.is_empty() || !validated_expressions.state.is_empty() {
+    if !formulas.transfer.is_empty() || !formulas.state.is_empty() {
         return Err(SetupError::InvalidParameter {
             name: "scenario.expressions".into(),
             reason: "validated expression bundle contains entries not used by checked edges".into(),
         });
     }
 
-    let routing = RoutingPlan::from_checked(&nodes, &edge_ids, &checked_edges, &edges, transfers);
-    let metrics = MetricPlan::from_spec(&source_spec, &node_ids);
-    let expressions = CompiledExpressions::from_slots(expression_slots, &source_spec.variables);
-    Ok(CompiledScenario::from_validated(
-        source_spec,
-        PlanProjections { node_ids, edge_ids, nodes, edges },
+    let edges = resolve_endpoints(&spec, &spec.nodes.keys().collect::<Vec<_>>())?;
+    let graph = CheckedGraph {
+        behaviors: checked_nodes.into_values().map(ScenarioNode::into_behavior).collect(),
+        connections: checked_edges.into_values().map(ScenarioEdge::into_connection).collect(),
+        edges,
         expressions,
-        routing,
-        metrics,
-    ))
+    };
+    Ok(CompiledScenario::from_checked(spec, graph))
 }
 
 fn missing_expression(edge_id: &EdgeId, field: &str) -> SetupError {
@@ -174,10 +138,56 @@ impl TryFrom<Scenario> for CompiledScenario {
     }
 }
 
-/// Converts the serde document into the immutable checked domain.  This is kept
-/// beside the existing graph validation so both entry points use identical graph
-/// passes and error vocabulary.
+/// Converts the serde document into the immutable checked domain.
 pub(crate) fn check_scenario(spec: ScenarioSpec) -> Result<Scenario, SetupError> {
+    let graph = check_graph(&spec, str::to_string, str::to_string)?;
+    let nodes = spec
+        .nodes
+        .iter()
+        .zip(graph.behaviors)
+        .map(|((id, node), behavior)| {
+            let node = ScenarioNode::from_parts(
+                node.id.clone(),
+                behavior,
+                node.label.clone(),
+                node.initial_value,
+                node.tags.clone(),
+                node.metadata.clone(),
+            );
+            (id.clone(), node)
+        })
+        .collect();
+    let edges = spec
+        .edges
+        .iter()
+        .zip(graph.connections)
+        .map(|((id, edge), connection)| {
+            let edge = ScenarioEdge::from_parts(
+                edge.id.clone(),
+                edge.from.clone(),
+                edge.to.clone(),
+                edge.transfer.clone(),
+                connection,
+                edge.enabled,
+                edge.metadata.clone(),
+            );
+            (id.clone(), edge)
+        })
+        .collect();
+    let [transfer, state] = graph.expressions.into_parts().map(|formulas| {
+        let formulas = spec.edges.keys().zip(formulas);
+        formulas.filter_map(|(id, formula)| Some((id.clone(), formula?))).collect()
+    });
+    Ok(Scenario::from_parts(spec, nodes, edges, ValidatedExpressions { transfer, state }))
+}
+
+/// Runs every graph check on a document. Both entry points go through here, so
+/// they report the same first error in the same words.
+fn check_graph<V>(
+    spec: &ScenarioSpec,
+    transfer_input: impl Fn(&str) -> V,
+    state_input: impl Fn(&str) -> V,
+) -> Result<CheckedGraph<V>, SetupError> {
     for (key, node) in &spec.nodes {
         if key != &node.id {
             return Err(SetupError::InvalidParameter {
@@ -194,38 +204,39 @@ pub(crate) fn check_scenario(spec: ScenarioSpec) -> Result<Scenario, SetupError>
             });
         }
     }
-    let mut nodes = BTreeMap::new();
+    let mut behaviors = Vec::with_capacity(spec.nodes.len());
     for (id, node) in &spec.nodes {
-        nodes.insert(id.clone(), check_node(id, node)?);
+        behaviors.push(check_node(id, node)?);
     }
-    let mut edges = BTreeMap::new();
+    let mut connections = Vec::with_capacity(spec.edges.len());
     for (id, edge) in &spec.edges {
-        edges.insert(id.clone(), check_edge(id, edge)?);
+        connections.push(check_edge(id, edge)?);
     }
 
     // Preserve the legacy graph passes after local tag/payload reconciliation.
-    validate_edge_references(&spec)?;
+    let node_ids = spec.nodes.keys().collect::<Vec<_>>();
+    let edges = resolve_endpoints(spec, &node_ids)?;
     for (index, condition) in spec.end_conditions.iter().enumerate() {
-        let path = format!("end_conditions[{index}]");
-        validate_end_condition_shape(condition, &path)?;
-        validate_end_condition_references(&spec, condition, &path)?;
+        validate_end_condition_shape(condition, format_args!("end_conditions[{index}]"))?;
+        validate_end_condition_references(
+            spec,
+            &node_ids,
+            condition,
+            format_args!("end_conditions[{index}]"),
+        )?;
     }
-    validate_transfer_metric_references(&spec)?;
-    validate_tracked_metric_references(&spec)?;
-    validate_resource_connection_cycles(&spec)?;
-    let slots = validate_connection_invariants(&spec)?;
-    validate_node_invariants(&spec)?;
-    validate_variable_sources(&spec)?;
-    let mut expressions = ValidatedExpressions::default();
-    for (id, slot) in spec.edges.keys().zip(slots) {
-        if let Some(expr) = slot.transfer {
-            expressions.transfer.insert(id.clone(), expr);
-        }
-        if let Some(expr) = slot.state {
-            expressions.state.insert(id.clone(), expr);
-        }
-    }
-    Ok(Scenario::from_parts(spec, nodes, edges, expressions))
+    validate_transfer_metric_references(spec, &node_ids)?;
+    validate_tracked_metric_references(spec, &node_ids)?;
+    let resource_edges =
+        edges.iter().zip(&connections).enumerate().filter_map(|(index, (edge, connection))| {
+            matches!(connection, ConnectionSpec::Resource(_)).then_some((index, *edge))
+        });
+    validate_resource_connection_cycles(spec, &node_ids, resource_edges.clone())?;
+    let expressions =
+        validate_connection_invariants(spec, &connections, transfer_input, state_input)?;
+    validate_node_invariants(spec, resource_edges)?;
+    validate_variable_sources(spec)?;
+    Ok(CheckedGraph { behaviors, connections, edges, expressions })
 }
 
 impl TryFrom<ScenarioSpec> for Scenario {
@@ -241,13 +252,13 @@ fn config_mismatch(id: &NodeId) -> SetupError {
         reason: "config does not match node family".into(),
     }
 }
-fn nz(value: u64, name: String, reason: &str) -> Result<NonZeroU64, SetupError> {
+fn nz(value: u64, name: impl FnOnce() -> String, reason: &str) -> Result<NonZeroU64, SetupError> {
     NonZeroU64::new(value)
-        .ok_or_else(|| SetupError::InvalidParameter { name, reason: reason.into() })
+        .ok_or_else(|| SetupError::InvalidParameter { name: name(), reason: reason.into() })
 }
-fn check_node(id: &NodeId, node: &NodeSpec) -> Result<ScenarioNode, SetupError> {
+fn check_node(id: &NodeId, node: &NodeSpec) -> Result<NodeBehavior, SetupError> {
     let mode = |m: &crate::types::NodeModeConfig| m.clone();
-    let behavior = match (&node.kind, &node.config) {
+    Ok(match (&node.kind, &node.config) {
         (NodeKind::Source, NodeConfig::None) => NodeBehavior::Source,
         (NodeKind::Pool, NodeConfig::None) => NodeBehavior::Pool(PoolConfig::default()),
         (NodeKind::Pool, NodeConfig::Pool(c)) => {
@@ -311,7 +322,7 @@ fn check_node(id: &NodeId, node: &NodeSpec) -> Result<ScenarioNode, SetupError> 
             DelayConfig::default()
                 .with_delay_steps(nz(
                     c.delay_steps,
-                    format!("nodes.{id}.config.delay_steps"),
+                    || format!("nodes.{id}.config.delay_steps"),
                     "must be greater than 0",
                 )?)
                 .with_mode(mode(&c.mode)),
@@ -321,14 +332,14 @@ fn check_node(id: &NodeId, node: &NodeSpec) -> Result<ScenarioNode, SetupError> 
             let mut q = QueueConfig::default()
                 .with_release_per_step(nz(
                     c.release_per_step,
-                    format!("nodes.{id}.config.release_per_step"),
+                    || format!("nodes.{id}.config.release_per_step"),
                     "must be greater than 0",
                 )?)
                 .with_mode(mode(&c.mode));
             if let Some(v) = c.capacity {
                 q = q.with_capacity(nz(
                     v,
-                    format!("nodes.{id}.config.capacity"),
+                    || format!("nodes.{id}.config.capacity"),
                     "must be greater than 0 when specified",
                 )?)
             }
@@ -339,20 +350,13 @@ fn check_node(id: &NodeId, node: &NodeSpec) -> Result<ScenarioNode, SetupError> 
         (NodeKind::Gate, NodeConfig::None) => NodeBehavior::Gate,
         (NodeKind::Custom(v), NodeConfig::None) => NodeBehavior::Custom(v.clone()),
         _ => return Err(config_mismatch(id)),
-    };
-    Ok(ScenarioNode::from_parts(
-        node.id.clone(),
-        behavior,
-        node.label.clone(),
-        node.initial_value,
-        node.tags.clone(),
-        node.metadata.clone(),
-    ))
+    })
 }
-fn check_edge(id: &EdgeId, edge: &EdgeSpec) -> Result<ScenarioEdge, SetupError> {
-    let connection = match edge.connection.kind {
+fn check_edge(id: &EdgeId, edge: &EdgeSpec) -> Result<ConnectionSpec, SetupError> {
+    static UNSET_STATE: LazyLock<StateConnectionConfig> = LazyLock::new(Default::default);
+    Ok(match edge.connection.kind {
         ConnectionKind::Resource => {
-            if edge.connection.state != Default::default() {
+            if edge.connection.state != *UNSET_STATE {
                 return Err(SetupError::InvalidParameter {
                     name: format!("edges.{id}.connection.state"),
                     reason: "resource connections cannot declare state connection semantics".into(),
@@ -360,7 +364,7 @@ fn check_edge(id: &EdgeId, edge: &EdgeSpec) -> Result<ScenarioEdge, SetupError> 
             }
             ConnectionSpec::Resource(ResourceConnection::default().with_token_size(nz(
                 edge.connection.resource.token_size,
-                format!("edges.{id}.connection.resource.token_size"),
+                || format!("edges.{id}.connection.resource.token_size"),
                 "must be greater than 0",
             )?))
         }
@@ -411,16 +415,7 @@ fn check_edge(id: &EdgeId, edge: &EdgeSpec) -> Result<ScenarioEdge, SetupError> 
             }
             ConnectionSpec::State(c)
         }
-    };
-    Ok(ScenarioEdge::from_parts(
-        edge.id.clone(),
-        edge.from.clone(),
-        edge.to.clone(),
-        edge.transfer.clone(),
-        connection,
-        edge.enabled,
-        edge.metadata.clone(),
-    ))
+    })
 }
 
 /// Rejects zero `max_steps` and malformed typed capture selections on a [`RunConfig`].
@@ -477,33 +472,31 @@ fn validate_batch_run_template_with_prefix(
 
 fn validate_end_condition_shape(
     condition: &EndConditionSpec,
-    path: &str,
+    path: fmt::Arguments<'_>,
 ) -> Result<(), SetupError> {
     match condition {
         EndConditionSpec::Any(nested_conditions) => {
-            let field_name = format!("{path}.any");
             if nested_conditions.is_empty() {
                 return Err(SetupError::InvalidParameter {
-                    name: field_name,
+                    name: format!("{path}.any"),
                     reason: "must contain at least one condition".to_string(),
                 });
             }
 
             for (index, nested) in nested_conditions.iter().enumerate() {
-                validate_end_condition_shape(nested, &format!("{path}.any[{index}]"))?;
+                validate_end_condition_shape(nested, format_args!("{path}.any[{index}]"))?;
             }
         }
         EndConditionSpec::All(nested_conditions) => {
-            let field_name = format!("{path}.all");
             if nested_conditions.is_empty() {
                 return Err(SetupError::InvalidParameter {
-                    name: field_name,
+                    name: format!("{path}.all"),
                     reason: "must contain at least one condition".to_string(),
                 });
             }
 
             for (index, nested) in nested_conditions.iter().enumerate() {
-                validate_end_condition_shape(nested, &format!("{path}.all[{index}]"))?;
+                validate_end_condition_shape(nested, format_args!("{path}.all[{index}]"))?;
             }
         }
         EndConditionSpec::MaxSteps { .. }
@@ -518,18 +511,29 @@ fn validate_end_condition_shape(
 
 fn validate_end_condition_references(
     spec: &ScenarioSpec,
+    node_ids: &[&NodeId],
     condition: &EndConditionSpec,
-    path: &str,
+    path: fmt::Arguments<'_>,
 ) -> Result<(), SetupError> {
     match condition {
         EndConditionSpec::Any(nested_conditions) => {
             for (index, nested) in nested_conditions.iter().enumerate() {
-                validate_end_condition_references(spec, nested, &format!("{path}.any[{index}]"))?;
+                validate_end_condition_references(
+                    spec,
+                    node_ids,
+                    nested,
+                    format_args!("{path}.any[{index}]"),
+                )?;
             }
         }
         EndConditionSpec::All(nested_conditions) => {
             for (index, nested) in nested_conditions.iter().enumerate() {
-                validate_end_condition_references(spec, nested, &format!("{path}.all[{index}]"))?;
+                validate_end_condition_references(
+                    spec,
+                    node_ids,
+                    nested,
+                    format_args!("{path}.all[{index}]"),
+                )?;
             }
         }
         EndConditionSpec::NodeAtLeast { node_id, .. }
@@ -547,7 +551,7 @@ fn validate_end_condition_references(
         }
         EndConditionSpec::MetricAtLeast { metric, .. }
         | EndConditionSpec::MetricAtMost { metric, .. } => {
-            if !metric_resolves_to_node(spec, metric) {
+            if node_position(node_ids, metric.as_str()).is_none() {
                 return Err(SetupError::InvalidGraphReference {
                     graph: format!("scenario[{}].metrics", spec.id),
                     reference: with_available_ids_hint(
@@ -564,10 +568,13 @@ fn validate_end_condition_references(
     Ok(())
 }
 
-fn validate_transfer_metric_references(spec: &ScenarioSpec) -> Result<(), SetupError> {
+fn validate_transfer_metric_references(
+    spec: &ScenarioSpec,
+    node_ids: &[&NodeId],
+) -> Result<(), SetupError> {
     for (edge_id, edge) in &spec.edges {
         if let TransferSpec::MetricScaled { metric, .. } = &edge.transfer {
-            if !metric_resolves_to_node(spec, metric) {
+            if node_position(node_ids, metric.as_str()).is_none() {
                 return Err(SetupError::InvalidGraphReference {
                     graph: format!("scenario[{}].metrics", spec.id),
                     reference: with_available_ids_hint(
@@ -585,9 +592,12 @@ fn validate_transfer_metric_references(spec: &ScenarioSpec) -> Result<(), SetupE
     Ok(())
 }
 
-fn validate_tracked_metric_references(spec: &ScenarioSpec) -> Result<(), SetupError> {
+fn validate_tracked_metric_references(
+    spec: &ScenarioSpec,
+    node_ids: &[&NodeId],
+) -> Result<(), SetupError> {
     for metric in &spec.tracked_metrics {
-        if !metric_resolves_to_node(spec, metric) {
+        if node_position(node_ids, metric.as_str()).is_none() {
             return Err(SetupError::InvalidGraphReference {
                 graph: format!("scenario[{}].metrics", spec.id),
                 reference: with_available_ids_hint(
@@ -600,10 +610,6 @@ fn validate_tracked_metric_references(spec: &ScenarioSpec) -> Result<(), SetupEr
     }
 
     Ok(())
-}
-
-fn metric_resolves_to_node(spec: &ScenarioSpec, metric: &MetricKey) -> bool {
-    spec.nodes.keys().any(|node_id| node_id.as_str() == metric.as_str())
 }
 
 fn available_node_ids(spec: &ScenarioSpec) -> Vec<String> {
@@ -624,130 +630,108 @@ fn with_available_ids_hint(reference: String, label: &str, available_ids: Vec<St
     format!("{reference}; hint: choose one of the available {label}: [{available}]")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VisitState {
-    Visiting,
-    Visited,
+fn validate_resource_connection_cycles(
+    spec: &ScenarioSpec,
+    node_ids: &[&NodeId],
+    resource_edges: impl Iterator<Item = (usize, CompiledEdge)>,
+) -> Result<(), SetupError> {
+    let mut arcs = Vec::with_capacity(spec.edges.len());
+    arcs.extend(resource_edges.map(|(_, edge)| (edge.source.value(), edge.target.value())));
+    arcs.sort_unstable();
+    match find_cycle(node_ids.len(), &arcs) {
+        Some(cycle) => Err(SetupError::CyclicGraph {
+            graph: format!("scenario[{}].resource_connections", spec.id),
+            cycle_path: cycle.into_iter().map(|node| node_ids[node].to_string()).collect(),
+        }),
+        None => Ok(()),
+    }
 }
 
-fn validate_resource_connection_cycles(spec: &ScenarioSpec) -> Result<(), SetupError> {
-    let mut adjacency: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    for edge in spec.edges.values() {
-        if matches!(edge.connection.kind, ConnectionKind::Resource) {
-            adjacency.entry(edge.from.clone()).or_default().push(edge.to.clone());
-        }
+/// Walks sorted `(source, target)` arcs depth first, lowest node first, and returns
+/// the first cycle it closes, with the closing node at both ends.
+fn find_cycle(node_count: usize, arcs: &[(usize, usize)]) -> Option<Vec<usize>> {
+    #[derive(Clone, Copy)]
+    enum Visit {
+        Unseen,
+        Active,
+        Done,
     }
 
-    for targets in adjacency.values_mut() {
-        targets.sort();
-        targets.dedup();
+    // Next arc to follow per node; its arcs end where another source begins.
+    let mut next_arc = vec![arcs.len(); node_count];
+    for (index, (source, _)) in arcs.iter().enumerate().rev() {
+        next_arc[*source] = index;
     }
-
-    let mut visit_state: BTreeMap<NodeId, VisitState> = BTreeMap::new();
-    let mut active_path: Vec<NodeId> = Vec::new();
-
-    for node_id in spec.nodes.keys() {
-        if visit_state.contains_key(node_id) {
-            continue;
+    let mut visits = vec![Visit::Unseen; node_count];
+    let mut path = Vec::new();
+    for root in 0..node_count {
+        if matches!(visits[root], Visit::Unseen) {
+            visits[root] = Visit::Active;
+            path.push(root);
         }
-
-        if let Some(cycle_path) =
-            detect_cycle_from(node_id, &adjacency, &mut visit_state, &mut active_path)
-        {
-            return Err(SetupError::CyclicGraph {
-                graph: format!("scenario[{}].resource_connections", spec.id),
-                cycle_path,
-            });
-        }
-    }
-
-    Ok(())
-}
-
-fn detect_cycle_from(
-    node_id: &NodeId,
-    adjacency: &BTreeMap<NodeId, Vec<NodeId>>,
-    visit_state: &mut BTreeMap<NodeId, VisitState>,
-    active_path: &mut Vec<NodeId>,
-) -> Option<Vec<String>> {
-    visit_state.insert(node_id.clone(), VisitState::Visiting);
-    active_path.push(node_id.clone());
-
-    if let Some(targets) = adjacency.get(node_id) {
-        for target in targets {
-            match visit_state.get(target).copied() {
-                Some(VisitState::Visited) => {}
-                Some(VisitState::Visiting) => {
-                    if let Some(start) =
-                        active_path.iter().position(|path_node| path_node == target)
-                    {
-                        let mut cycle_path = active_path[start..]
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>();
-                        cycle_path.push(target.to_string());
-                        return Some(cycle_path);
-                    }
-                    return Some(vec![target.to_string(), target.to_string()]);
+        while let Some(&node) = path.last() {
+            let target = match arcs.get(next_arc[node]) {
+                Some(&(source, target)) if source == node => target,
+                _ => {
+                    visits[node] = Visit::Done;
+                    path.pop();
+                    continue;
                 }
-                None => {
-                    if let Some(cycle_path) =
-                        detect_cycle_from(target, adjacency, visit_state, active_path)
-                    {
-                        return Some(cycle_path);
-                    }
+            };
+            next_arc[node] += 1;
+            match visits[target] {
+                Visit::Unseen => {
+                    visits[target] = Visit::Active;
+                    path.push(target);
                 }
+                Visit::Active => {
+                    let start = path.iter().position(|node| *node == target)?;
+                    path.drain(..start);
+                    path.push(target);
+                    return Some(path);
+                }
+                Visit::Done => {}
             }
         }
     }
-
-    active_path.pop();
-    visit_state.insert(node_id.clone(), VisitState::Visited);
     None
 }
 
-fn validate_connection_invariants(spec: &ScenarioSpec) -> Result<Vec<ExpressionSlots>, SetupError> {
-    let mut expressions = Vec::with_capacity(spec.edges.len());
-    let runtime = ExprRuntime::new();
-    for (edge_id, edge) in &spec.edges {
-        let transfer = match edge.connection.kind {
-            ConnectionKind::Resource => {
-                let transfer = validate_resource_connection_invariants(&runtime, edge_id, edge)?;
-                if edge.connection.state != Default::default() {
-                    return Err(SetupError::InvalidParameter {
-                        name: format!("edges.{edge_id}.connection.state"),
-                        reason: "resource connections cannot declare state connection semantics"
-                            .to_string(),
-                    });
+fn validate_connection_invariants<V>(
+    spec: &ScenarioSpec,
+    connections: &[ConnectionSpec],
+    transfer_input: impl Fn(&str) -> V,
+    state_input: impl Fn(&str) -> V,
+) -> Result<CompiledExpressions<V>, SetupError> {
+    let mut expressions = CompiledExpressions::new();
+    for (index, ((edge_id, edge), connection)) in spec.edges.iter().zip(connections).enumerate() {
+        let index = EdgeIndex::new(index);
+        match connection {
+            ConnectionSpec::Resource(_) => {
+                if let Some(formula) =
+                    validate_resource_connection_invariants(edge_id, edge, &transfer_input)?
+                {
+                    expressions.push_transfer(index, formula);
                 }
-                transfer
             }
-            ConnectionKind::State => None,
-        };
-        let state = match edge.connection.kind {
-            ConnectionKind::State => {
-                validate_state_connection_invariants(&runtime, spec, edge_id, edge)?
+            ConnectionSpec::State(state) => {
+                if let Some(formula) =
+                    validate_state_connection_invariants(spec, edge_id, edge, state, &state_input)?
+                {
+                    expressions.push_state(index, formula);
+                }
             }
-            ConnectionKind::Resource => None,
-        };
-        expressions.push(ExpressionSlots { transfer, state });
+        }
     }
 
     Ok(expressions)
 }
 
-fn validate_resource_connection_invariants(
-    runtime: &ExprRuntime,
+fn validate_resource_connection_invariants<V>(
     edge_id: &EdgeId,
     edge: &EdgeSpec,
-) -> Result<Option<crate::expr::CompiledExpr>, SetupError> {
-    if edge.connection.resource.token_size == 0 {
-        return Err(SetupError::InvalidParameter {
-            name: format!("edges.{edge_id}.connection.resource.token_size"),
-            reason: "must be greater than 0".to_string(),
-        });
-    }
-
+    input: impl Fn(&str) -> V,
+) -> Result<Option<CompiledExpr<V>>, SetupError> {
     match &edge.transfer {
         TransferSpec::Fixed { amount } => {
             if !amount.is_finite() || *amount <= 0.0 || !is_whole_number(*amount) {
@@ -766,39 +750,27 @@ fn validate_resource_connection_invariants(
                 });
             }
         }
-        TransferSpec::Expression { .. } => {}
+        TransferSpec::Expression { formula } => {
+            let name = || format!("edges.{edge_id}.transfer.expression.formula");
+            return validate_formula(name, formula, input).map(Some);
+        }
         TransferSpec::MetricScaled { .. } | TransferSpec::Remaining => {}
     }
 
-    let expression = match &edge.transfer {
-        TransferSpec::Expression { formula } => Some(validate_formula(
-            runtime,
-            format!("edges.{edge_id}.transfer.expression.formula"),
-            formula,
-        )?),
-        _ => None,
-    };
-    Ok(expression)
+    Ok(None)
 }
 
 /// Checks state-connection shape. Rejects Modifier → Delay/Queue: modifiers write
 /// node values without timeline `record_arrival`/`record_release`, which desyncs
 /// scheduled tokens from physical inventory.
-fn validate_state_connection_invariants(
-    runtime: &ExprRuntime,
+fn validate_state_connection_invariants<V>(
     spec: &ScenarioSpec,
     edge_id: &EdgeId,
     edge: &EdgeSpec,
-) -> Result<Option<crate::expr::CompiledExpr>, SetupError> {
-    if edge.connection.resource != ResourceConnectionConfig::default() {
-        return Err(SetupError::InvalidParameter {
-            name: format!("edges.{edge_id}.connection.resource"),
-            reason: "state connections cannot customize resource token settings".to_string(),
-        });
-    }
-
-    let state = &edge.connection.state;
-    let formula = state.formula.trim();
+    state: &StateConnection,
+    input: impl Fn(&str) -> V,
+) -> Result<Option<CompiledExpr<V>>, SetupError> {
+    let formula = state.formula().trim();
     if formula.is_empty() {
         return Err(SetupError::InvalidParameter {
             name: format!("edges.{edge_id}.connection.state.formula"),
@@ -806,47 +778,38 @@ fn validate_state_connection_invariants(
         });
     }
 
-    if matches!(state.role, StateConnectionRole::Modifier) && !formula_has_explicit_sign(formula) {
+    if matches!(state.role(), StateConnectionRole::Modifier) && !formula_has_explicit_sign(formula)
+    {
         return Err(SetupError::InvalidParameter {
             name: format!("edges.{edge_id}.connection.state.formula"),
             reason: "modifier formulas must start with `+` or `-`".to_string(),
         });
     }
 
-    let expression = if matches!(state.role, StateConnectionRole::Modifier) {
-        Some(validate_formula(
-            runtime,
-            format!("edges.{edge_id}.connection.state.formula"),
-            formula,
-        )?)
+    let expression = if matches!(state.role(), StateConnectionRole::Modifier) {
+        let name = || format!("edges.{edge_id}.connection.state.formula");
+        Some(validate_formula(name, formula, input)?)
     } else {
         None
     };
 
-    if let Some(filter) = state.resource_filter.as_deref() {
+    if let Some(filter) = state.resource_filter() {
         if filter.trim().is_empty() {
             return Err(SetupError::InvalidParameter {
                 name: format!("edges.{edge_id}.connection.state.resource_filter"),
                 reason: "must not be blank when specified".to_string(),
             });
         }
-    } else if matches!(state.role, StateConnectionRole::Filter) {
+    } else if matches!(state.role(), StateConnectionRole::Filter) {
         return Err(SetupError::InvalidParameter {
             name: format!("edges.{edge_id}.connection.state.resource_filter"),
             reason: "filter state connections require a resource filter".to_string(),
         });
     }
 
-    match state.target {
-        StateConnectionTarget::Node => {
-            if state.target_connection.is_some() {
-                return Err(SetupError::InvalidParameter {
-                    name: format!("edges.{edge_id}.connection.state.target_connection"),
-                    reason: "node targets cannot also declare a target connection".to_string(),
-                });
-            }
-
-            if matches!(state.role, StateConnectionRole::Modifier) {
+    match state.target() {
+        StateTarget::Node => {
+            if matches!(state.role(), StateConnectionRole::Modifier) {
                 if let Some(target) = spec.nodes.get(&edge.to) {
                     if matches!(target.kind, NodeKind::Delay | NodeKind::Queue) {
                         return Err(SetupError::InvalidParameter {
@@ -858,9 +821,7 @@ fn validate_state_connection_invariants(
                 }
             }
         }
-        StateConnectionTarget::ResourceConnection => {
-            let target_id =
-                required_state_target_connection(edge_id, state.target_connection.as_ref())?;
+        StateTarget::ResourceConnection(target_id) => {
             let target_edge = required_target_edge(spec, edge_id, target_id)?;
             if !matches!(target_edge.connection.kind, ConnectionKind::Resource) {
                 return Err(SetupError::InvalidParameter {
@@ -869,9 +830,7 @@ fn validate_state_connection_invariants(
                 });
             }
         }
-        StateConnectionTarget::StateConnection => {
-            let target_id =
-                required_state_target_connection(edge_id, state.target_connection.as_ref())?;
+        StateTarget::StateConnection(target_id) => {
             let target_edge = required_target_edge(spec, edge_id, target_id)?;
             if !matches!(target_edge.connection.kind, ConnectionKind::State) {
                 return Err(SetupError::InvalidParameter {
@@ -880,15 +839,15 @@ fn validate_state_connection_invariants(
                 });
             }
         }
-        StateConnectionTarget::Formula => {
-            if matches!(state.role, StateConnectionRole::Trigger) {
+        StateTarget::Formula(target_id) => {
+            if matches!(state.role(), StateConnectionRole::Trigger) {
                 return Err(SetupError::InvalidParameter {
                     name: format!("edges.{edge_id}.connection.state.target"),
                     reason: "trigger connections cannot target formulas".to_string(),
                 });
             }
 
-            if !matches!(state.role, StateConnectionRole::Modifier) {
+            if !matches!(state.role(), StateConnectionRole::Modifier) {
                 return Err(SetupError::InvalidParameter {
                     name: format!("edges.{edge_id}.connection.state.target"),
                     reason: "formula targets are only valid for modifier state connections"
@@ -896,23 +855,11 @@ fn validate_state_connection_invariants(
                 });
             }
 
-            let target_id =
-                required_state_target_connection(edge_id, state.target_connection.as_ref())?;
             let _ = required_target_edge(spec, edge_id, target_id)?;
         }
     }
 
     Ok(expression)
-}
-
-fn required_state_target_connection<'a>(
-    edge_id: &EdgeId,
-    target: Option<&'a EdgeId>,
-) -> Result<&'a EdgeId, SetupError> {
-    target.ok_or_else(|| SetupError::InvalidParameter {
-        name: format!("edges.{edge_id}.connection.state.target_connection"),
-        reason: "must be set for this target kind".to_string(),
-    })
 }
 
 fn required_target_edge<'a>(
@@ -936,13 +883,13 @@ fn formula_has_explicit_sign(formula: &str) -> bool {
     matches!(formula.chars().next(), Some('+') | Some('-'))
 }
 
-fn validate_formula(
-    runtime: &ExprRuntime,
-    name: String,
+fn validate_formula<V>(
+    name: impl Fn() -> String,
     formula: &str,
-) -> Result<crate::expr::CompiledExpr, SetupError> {
-    runtime.compile(formula).map_err(|error| SetupError::InvalidParameter {
-        name,
+    input: impl Fn(&str) -> V,
+) -> Result<CompiledExpr<V>, SetupError> {
+    ExprRuntime::new().compile_with(formula, input).map_err(|error| SetupError::InvalidParameter {
+        name: name(),
         reason: format!("invalid expression: {error}"),
     })
 }
@@ -958,12 +905,12 @@ fn is_whole_number(value: f64) -> bool {
 /// confusing `ExprError::UnknownVariable`).
 fn validate_variable_sources(spec: &ScenarioSpec) -> Result<(), SetupError> {
     for (name, source) in &spec.variables.sources {
-        let path = format!("variables.sources.{name}");
+        let path = || format!("variables.sources.{name}");
         match source {
             VariableSourceSpec::Constant { value } => {
                 if !value.is_finite() {
                     return Err(SetupError::InvalidParameter {
-                        name: format!("{path}.value"),
+                        name: format!("{}.value", path()),
                         reason: "must be finite".to_string(),
                     });
                 }
@@ -971,7 +918,7 @@ fn validate_variable_sources(spec: &ScenarioSpec) -> Result<(), SetupError> {
             VariableSourceSpec::RandomInterval { min, max } => {
                 if min > max {
                     return Err(SetupError::InvalidParameter {
-                        name: format!("{path}.min"),
+                        name: format!("{}.min", path()),
                         reason: "min must be less than or equal to max".to_string(),
                     });
                 }
@@ -979,14 +926,14 @@ fn validate_variable_sources(spec: &ScenarioSpec) -> Result<(), SetupError> {
             VariableSourceSpec::RandomList { values } => {
                 if values.is_empty() {
                     return Err(SetupError::InvalidParameter {
-                        name: format!("{path}.values"),
+                        name: format!("{}.values", path()),
                         reason: "must contain at least one element".to_string(),
                     });
                 }
                 for (index, value) in values.iter().enumerate() {
                     if !value.is_finite() {
                         return Err(SetupError::InvalidParameter {
-                            name: format!("{path}.values[{index}]"),
+                            name: format!("{}.values[{index}]", path()),
                             reason: "must be finite".to_string(),
                         });
                     }
@@ -995,21 +942,21 @@ fn validate_variable_sources(spec: &ScenarioSpec) -> Result<(), SetupError> {
             VariableSourceSpec::RandomMatrix { values } => {
                 if values.is_empty() {
                     return Err(SetupError::InvalidParameter {
-                        name: format!("{path}.values"),
+                        name: format!("{}.values", path()),
                         reason: "must contain at least one row".to_string(),
                     });
                 }
                 for (row_index, row) in values.iter().enumerate() {
                     if row.is_empty() {
                         return Err(SetupError::InvalidParameter {
-                            name: format!("{path}.values[{row_index}]"),
+                            name: format!("{}.values[{row_index}]", path()),
                             reason: "rows must contain at least one element".to_string(),
                         });
                     }
                     for (col_index, value) in row.iter().enumerate() {
                         if !value.is_finite() {
                             return Err(SetupError::InvalidParameter {
-                                name: format!("{path}.values[{row_index}][{col_index}]"),
+                                name: format!("{}.values[{row_index}][{col_index}]", path()),
                                 reason: "must be finite".to_string(),
                             });
                         }
@@ -1022,8 +969,18 @@ fn validate_variable_sources(spec: &ScenarioSpec) -> Result<(), SetupError> {
     Ok(())
 }
 
-fn validate_node_invariants(spec: &ScenarioSpec) -> Result<(), SetupError> {
-    for (node_id, node) in &spec.nodes {
+fn validate_node_invariants(
+    spec: &ScenarioSpec,
+    resource_edges: impl Iterator<Item = (usize, CompiledEdge)>,
+) -> Result<(), SetupError> {
+    // First inbound and outbound resource edge per node.
+    let mut links = vec![(None, None); spec.nodes.len()];
+    for (index, edge) in resource_edges {
+        links[edge.target.value()].0.get_or_insert(index);
+        links[edge.source.value()].1.get_or_insert(index);
+    }
+
+    for ((node_id, node), (inbound, outbound)) in spec.nodes.iter().zip(links) {
         if !node.initial_value.is_finite() {
             return Err(SetupError::InvalidParameter {
                 name: format!("nodes.{node_id}.initial_value"),
@@ -1033,10 +990,15 @@ fn validate_node_invariants(spec: &ScenarioSpec) -> Result<(), SetupError> {
 
         match node.kind {
             NodeKind::Pool => validate_pool_constraints(node_id, node)?,
-            NodeKind::Converter | NodeKind::Trader => {
-                validate_converter_or_trader_connections(spec, node_id, &node.kind)?
+            NodeKind::Converter | NodeKind::Trader => validate_converter_or_trader_connections(
+                node_id,
+                &node.kind,
+                inbound.is_some(),
+                outbound.is_some(),
+            )?,
+            NodeKind::TriggerGate => {
+                validate_trigger_gate_inputs(spec, node_id, inbound, outbound)?
             }
-            NodeKind::TriggerGate => validate_trigger_gate_inputs(spec, node_id)?,
             NodeKind::Delay => validate_delay_constraints(node_id, node)?,
             NodeKind::Queue => validate_queue_constraints(node_id, node)?,
             NodeKind::Source
@@ -1080,17 +1042,11 @@ fn validate_pool_constraints(node_id: &NodeId, node: &NodeSpec) -> Result<(), Se
 }
 
 fn validate_converter_or_trader_connections(
-    spec: &ScenarioSpec,
     node_id: &NodeId,
     kind: &NodeKind,
+    has_inbound: bool,
+    has_outbound: bool,
 ) -> Result<(), SetupError> {
-    let has_inbound = spec.edges.values().any(|edge| {
-        edge.to == *node_id && matches!(edge.connection.kind, ConnectionKind::Resource)
-    });
-    let has_outbound = spec.edges.values().any(|edge| {
-        edge.from == *node_id && matches!(edge.connection.kind, ConnectionKind::Resource)
-    });
-
     if has_inbound && has_outbound {
         return Ok(());
     }
@@ -1113,10 +1069,14 @@ fn validate_converter_or_trader_connections(
     Err(SetupError::InvalidParameter { name: format!("nodes.{node_id}.connections"), reason })
 }
 
-fn validate_trigger_gate_inputs(spec: &ScenarioSpec, node_id: &NodeId) -> Result<(), SetupError> {
-    if let Some((edge_id, _)) = spec.edges.iter().find(|(_, edge)| {
-        edge.to == *node_id && matches!(edge.connection.kind, ConnectionKind::Resource)
-    }) {
+fn validate_trigger_gate_inputs(
+    spec: &ScenarioSpec,
+    node_id: &NodeId,
+    inbound: Option<usize>,
+    outbound: Option<usize>,
+) -> Result<(), SetupError> {
+    let edge_id = |index: usize| spec.edges.keys().nth(index);
+    if let Some(edge_id) = inbound.and_then(edge_id) {
         return Err(SetupError::InvalidParameter {
             name: format!("nodes.{node_id}.inputs"),
             reason: format!(
@@ -1125,9 +1085,7 @@ fn validate_trigger_gate_inputs(spec: &ScenarioSpec, node_id: &NodeId) -> Result
         });
     }
 
-    if let Some((edge_id, _)) = spec.edges.iter().find(|(_, edge)| {
-        edge.from == *node_id && matches!(edge.connection.kind, ConnectionKind::Resource)
-    }) {
+    if let Some(edge_id) = outbound.and_then(edge_id) {
         return Err(SetupError::InvalidParameter {
             name: format!("nodes.{node_id}.outputs"),
             reason: format!(

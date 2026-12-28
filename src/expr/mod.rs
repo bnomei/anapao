@@ -40,8 +40,9 @@ pub struct ExprRuntime;
 #[derive(Debug, Clone, PartialEq)]
 /// Compiled expression AST for repeated deterministic evaluation.
 ///
-/// Parsing leaves variables as names; [`CompiledExpr::bind`] replaces them with
-/// inputs a caller can read without comparing strings.
+/// Variables are names unless [`ExprRuntime::compile_with`] or
+/// [`CompiledExpr::bind`] turns them into inputs a caller can read without
+/// comparing strings.
 pub(crate) struct CompiledExpr<V = String> {
     ast: Expr<V>,
 }
@@ -79,12 +80,21 @@ impl ExprRuntime {
 
     /// Parses an expression once for reuse across repeated evaluations.
     pub(crate) fn compile(&self, expression: &str) -> Result<CompiledExpr, ExprError> {
+        self.compile_with(expression, str::to_string)
+    }
+
+    /// Parses an expression, turning each variable name into a caller's input.
+    pub(crate) fn compile_with<V>(
+        &self,
+        expression: &str,
+        variable: impl Fn(&str) -> V,
+    ) -> Result<CompiledExpr<V>, ExprError> {
         let trimmed = expression.trim();
         if trimmed.is_empty() {
             return Err(ExprError::Empty);
         }
 
-        let ast = Parser::new(trimmed)?.parse()?;
+        let ast = Parser::new(trimmed, variable)?.parse()?;
         Ok(CompiledExpr { ast })
     }
 
@@ -189,8 +199,8 @@ enum Function {
 }
 
 impl Function {
-    fn from_name(name: String) -> Self {
-        match name.as_str() {
+    fn from_name(name: &str) -> Self {
+        match name {
             "log" => Self::Log,
             "ln" => Self::Ln,
             "exp" => Self::Exp,
@@ -204,7 +214,7 @@ impl Function {
             "max" => Self::Max,
             "pow" => Self::Pow,
             "clamp" => Self::Clamp,
-            _ => Self::Unknown(name),
+            _ => Self::Unknown(name.to_string()),
         }
     }
 
@@ -255,10 +265,10 @@ enum BinaryOp {
     NotEqual,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Token {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Token<'a> {
     Number(f64),
-    Ident(String),
+    Ident(&'a str),
     Plus,
     Minus,
     Star,
@@ -276,11 +286,11 @@ enum Token {
     End,
 }
 
-impl Token {
+impl Token<'_> {
     fn label(&self) -> String {
         match self {
             Token::Number(value) => value.to_string(),
-            Token::Ident(name) => name.clone(),
+            Token::Ident(name) => name.to_string(),
             Token::Plus => "+".to_string(),
             Token::Minus => "-".to_string(),
             Token::Star => "*".to_string(),
@@ -311,7 +321,7 @@ impl<'a> Lexer<'a> {
         Self { input, bytes: input.as_bytes(), pos: 0 }
     }
 
-    fn next_token(&mut self) -> Result<(Token, usize), ExprError> {
+    fn next_token(&mut self) -> Result<(Token<'a>, usize), ExprError> {
         self.skip_spaces();
         let position = self.pos;
         let Some(byte) = self.bytes.get(self.pos).copied() else {
@@ -410,7 +420,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_ident(&mut self) -> Token {
+    fn lex_ident(&mut self) -> Token<'a> {
         let start = self.pos;
         while let Some(byte) = self.bytes.get(self.pos) {
             if byte.is_ascii_alphanumeric() || *byte == b'_' {
@@ -419,10 +429,10 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        Token::Ident(self.input[start..self.pos].to_string())
+        Token::Ident(&self.input[start..self.pos])
     }
 
-    fn lex_number(&mut self) -> Result<Token, ExprError> {
+    fn lex_number(&mut self) -> Result<Token<'a>, ExprError> {
         let start = self.pos;
         let mut seen_dot = false;
         let mut seen_exp = false;
@@ -455,19 +465,20 @@ impl<'a> Lexer<'a> {
     }
 }
 
-struct Parser<'a> {
+struct Parser<'a, F> {
     lexer: Lexer<'a>,
-    current: (Token, usize),
+    current: (Token<'a>, usize),
+    variable: F,
 }
 
-impl<'a> Parser<'a> {
-    fn new(input: &'a str) -> Result<Self, ExprError> {
+impl<'a, V, F: Fn(&str) -> V> Parser<'a, F> {
+    fn new(input: &'a str, variable: F) -> Result<Self, ExprError> {
         let mut lexer = Lexer::new(input);
         let current = lexer.next_token()?;
-        Ok(Self { lexer, current })
+        Ok(Self { lexer, current, variable })
     }
 
-    fn parse(mut self) -> Result<Expr, ExprError> {
+    fn parse(mut self) -> Result<Expr<V>, ExprError> {
         let expr = self.parse_expression()?;
         if !matches!(self.current.0, Token::End) {
             return Err(ExprError::UnexpectedToken {
@@ -478,11 +489,11 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn parse_expression(&mut self) -> Result<Expr, ExprError> {
+    fn parse_expression(&mut self) -> Result<Expr<V>, ExprError> {
         self.parse_comparison()
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr, ExprError> {
+    fn parse_comparison(&mut self) -> Result<Expr<V>, ExprError> {
         let mut left = self.parse_additive()?;
         loop {
             let op = match self.current.0 {
@@ -501,7 +512,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_additive(&mut self) -> Result<Expr, ExprError> {
+    fn parse_additive(&mut self) -> Result<Expr<V>, ExprError> {
         let mut left = self.parse_term()?;
         loop {
             let op = match self.current.0 {
@@ -516,7 +527,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_term(&mut self) -> Result<Expr, ExprError> {
+    fn parse_term(&mut self) -> Result<Expr<V>, ExprError> {
         let mut left = self.parse_unary()?;
         loop {
             let op = match self.current.0 {
@@ -532,7 +543,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr, ExprError> {
+    fn parse_unary(&mut self) -> Result<Expr<V>, ExprError> {
         match self.current.0 {
             Token::Plus => {
                 self.bump()?;
@@ -546,8 +557,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, ExprError> {
-        match self.current.0.clone() {
+    fn parse_primary(&mut self) -> Result<Expr<V>, ExprError> {
+        match self.current.0 {
             Token::Number(value) => {
                 self.bump()?;
                 Ok(Expr::Number(value))
@@ -570,7 +581,7 @@ impl<'a> Parser<'a> {
                     self.expect(Token::RParen)?;
                     Ok(Expr::Call { name: Function::from_name(name), args })
                 } else {
-                    Ok(Expr::Variable(name))
+                    Ok(Expr::Variable((self.variable)(name)))
                 }
             }
             Token::LParen => {

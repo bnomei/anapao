@@ -11,8 +11,8 @@ use crate::{
     expr::CompiledExpr,
     types::{
         ActionMode, ConnectionSpec, EdgeId, EndConditionSpec, MetricKey, NodeBehavior, NodeId,
-        NodeModeConfig, ScenarioEdge, ScenarioId, ScenarioNode, ScenarioSpec, StateConnectionRole,
-        StateTarget, VariableRuntimeConfig,
+        NodeModeConfig, ScenarioId, ScenarioSpec, StateConnectionRole, StateTarget, TransferSpec,
+        VariableRuntimeConfig,
     },
 };
 
@@ -29,23 +29,29 @@ struct ExecutionPlan {
     expressions: CompiledExpressions,
     routing: RoutingPlan,
     metrics: MetricPlan,
-    variables: VariableRuntimeConfig,
     end_conditions: Box<[EndCondition]>,
 }
 
-/// Node and edge projections, each in ID order so an ID's position is its index.
-pub(crate) struct PlanProjections {
-    pub(crate) node_ids: Vec<NodeId>,
-    pub(crate) edge_ids: Vec<EdgeId>,
-    pub(crate) nodes: Vec<CompiledNode>,
+/// What graph checking learned about a scenario, in the node and edge order of its
+/// source document. `V` is what the formulas' variables were turned into.
+pub(crate) struct CheckedGraph<V> {
+    pub(crate) behaviors: Vec<NodeBehavior>,
+    pub(crate) connections: Vec<ConnectionSpec>,
     pub(crate) edges: Vec<CompiledEdge>,
+    pub(crate) expressions: CompiledExpressions<V>,
 }
 
-/// Expression ASTs retained in edge-index order by successful compilation.
+/// Expression ASTs by edge index. Edges past the last formula have no slot.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CompiledExpressions {
-    transfer_by_edge: Box<[Option<CompiledExpr<FormulaInput>>]>,
-    state_by_edge: Box<[Option<CompiledExpr<FormulaInput>>]>,
+pub(crate) struct CompiledExpressions<V = FormulaInput> {
+    transfer_by_edge: Vec<Option<CompiledExpr<V>>>,
+    state_by_edge: Vec<Option<CompiledExpr<V>>>,
+}
+
+/// Resolves formula variable names against one scenario's variable sources.
+pub(crate) struct FormulaNames<'a> {
+    /// Source names in map order, so a name's position is its slot.
+    sources: Vec<&'a str>,
 }
 
 /// What a formula variable reads while a step runs.
@@ -80,13 +86,6 @@ pub(crate) enum EndCondition {
     NodeAtMost { node: NodeIndex, value_scaled: i64 },
     Any(Box<[EndCondition]>),
     All(Box<[EndCondition]>),
-}
-
-/// The two parse results associated with an edge while validation is assembling
-/// the immutable plan. `None` means that edge has no expression of that kind.
-pub(crate) struct ExpressionSlots {
-    pub(crate) transfer: Option<CompiledExpr>,
-    pub(crate) state: Option<CompiledExpr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -215,29 +214,43 @@ impl CompiledScenario {
         self.0.edges.len()
     }
 
-    pub(crate) fn from_validated(
+    /// Lays out a scenario whose graph passed every check.
+    pub(crate) fn from_checked(
         source_spec: ScenarioSpec,
-        projections: PlanProjections,
-        expressions: CompiledExpressions,
-        routing: RoutingPlan,
-        metrics: MetricPlan,
+        graph: CheckedGraph<FormulaInput>,
     ) -> Self {
-        let variables = source_spec.variables.clone();
+        let node_ids = source_spec.nodes.keys().cloned().collect::<Box<[_]>>();
+        let edge_ids = source_spec.edges.keys().cloned().collect::<Box<[_]>>();
+        let nodes = graph
+            .behaviors
+            .into_iter()
+            .zip(source_spec.nodes.values())
+            .map(|(behavior, node)| CompiledNode { behavior, initial_value: node.initial_value })
+            .collect::<Box<[_]>>();
+        let edges = graph.edges.into_boxed_slice();
+        let routing = RoutingPlan::from_checked(
+            &source_spec,
+            &node_ids,
+            &edge_ids,
+            &nodes,
+            &edges,
+            &graph.connections,
+        );
+        let metrics = MetricPlan::from_spec(&source_spec, &node_ids);
         let end_conditions = source_spec
             .end_conditions
             .iter()
-            .map(|condition| EndCondition::resolve(condition, &projections.node_ids))
+            .map(|condition| EndCondition::resolve(condition, &node_ids))
             .collect();
         Self(Arc::new(ExecutionPlan {
             source_spec,
-            node_ids: projections.node_ids.into_boxed_slice(),
-            edge_ids: projections.edge_ids.into_boxed_slice(),
-            nodes: projections.nodes.into_boxed_slice(),
-            edges: projections.edges.into_boxed_slice(),
-            expressions,
+            node_ids,
+            edge_ids,
+            nodes,
+            edges,
+            expressions: graph.expressions,
             routing,
             metrics,
-            variables,
             end_conditions,
         }))
     }
@@ -274,8 +287,8 @@ impl CompiledScenario {
         &self.0.metrics.tracked_nodes
     }
 
-    pub(crate) fn variables(&self) -> &crate::types::VariableRuntimeConfig {
-        &self.0.variables
+    pub(crate) fn variables(&self) -> &VariableRuntimeConfig {
+        &self.0.source_spec.variables
     }
 
     pub(crate) fn end_conditions(&self) -> &[EndCondition] {
@@ -292,11 +305,6 @@ impl CompiledScenario {
 }
 
 impl CompiledNode {
-    pub(crate) fn new(node: ScenarioNode) -> Self {
-        let initial_value = node.initial_value();
-        Self { behavior: node.into_behavior(), initial_value }
-    }
-
     pub(crate) fn behavior(&self) -> &NodeBehavior {
         &self.behavior
     }
@@ -326,22 +334,32 @@ impl EdgeIndex {
     }
 }
 
-fn node_position(node_ids: &[NodeId], name: &str) -> Option<usize> {
-    node_ids.binary_search_by(|node_id| node_id.as_str().cmp(name)).ok()
+/// Finds a name among sorted node IDs.
+pub(crate) fn node_position(node_ids: &[impl AsRef<str>], name: &str) -> Option<usize> {
+    node_ids.binary_search_by(|node_id| node_id.as_ref().cmp(name)).ok()
 }
 
 /// Resolves a metric that checked compilation already matched to a node.
-pub(crate) fn checked_metric_node(node_ids: &[NodeId], metric: &MetricKey) -> NodeIndex {
+fn checked_metric_node(node_ids: &[NodeId], metric: &MetricKey) -> NodeIndex {
     node_position(node_ids, metric.as_str()).map(NodeIndex).expect("checked metrics name a node")
 }
 
-impl CompiledEdge {
-    /// Resolves endpoints that checked compilation already matched to nodes.
-    pub(crate) fn resolve(edge: &ScenarioEdge, node_ids: &[NodeId]) -> Self {
-        let node = |id: &NodeId| {
-            node_ids.binary_search(id).map(NodeIndex).expect("checked edges join known nodes")
-        };
-        Self { source: node(edge.from()), target: node(edge.to()) }
+impl CompiledTransfer {
+    /// Projects a transfer that passed every graph check.
+    fn from_checked(transfer: &TransferSpec, node_ids: &[NodeId]) -> Self {
+        match transfer {
+            TransferSpec::Fixed { amount } => Self::Fixed { amount: *amount },
+            TransferSpec::Fraction { numerator, denominator } => Self::Fraction {
+                numerator: *numerator,
+                denominator: NonZeroU64::new(*denominator)
+                    .expect("checked fractions have a non-zero denominator"),
+            },
+            TransferSpec::Remaining => Self::Remaining,
+            TransferSpec::MetricScaled { metric, factor } => {
+                Self::MetricScaled { node: checked_metric_node(node_ids, metric), factor: *factor }
+            }
+            TransferSpec::Expression { .. } => Self::Expression,
+        }
     }
 }
 
@@ -375,68 +393,85 @@ impl EndCondition {
     }
 }
 
-impl CompiledExpressions {
-    pub(crate) fn from_slots(
-        slots: Vec<ExpressionSlots>,
-        variables: &VariableRuntimeConfig,
-    ) -> Self {
-        let variable = |name: &str| FormulaInput::Variable {
-            slot: variables.sources.keys().position(|source| source == name),
-            name: name.to_string(),
-        };
-        let shared = |name: &str| match name {
+impl<'a> FormulaNames<'a> {
+    pub(crate) fn new(variables: &'a VariableRuntimeConfig) -> Self {
+        Self { sources: variables.sources.keys().map(String::as_str).collect() }
+    }
+
+    /// Resolves a name used in a transfer formula.
+    pub(crate) fn transfer(&self, name: &str) -> FormulaInput {
+        match name {
+            "from" => FormulaInput::Origin,
+            "to" => FormulaInput::Destination,
+            _ => self.shared(name),
+        }
+    }
+
+    /// Resolves a name used in a state formula.
+    pub(crate) fn state(&self, name: &str) -> FormulaInput {
+        match name {
+            "source" | "S" => FormulaInput::Origin,
+            "target" => FormulaInput::Destination,
+            _ => self.shared(name),
+        }
+    }
+
+    fn shared(&self, name: &str) -> FormulaInput {
+        match name {
             "available" => FormulaInput::Available,
             "step" => FormulaInput::Step,
             "next_step" => FormulaInput::NextStep,
             "nodes" => FormulaInput::Nodes,
             "total" => FormulaInput::Total,
             "is_positive_total" => FormulaInput::PositiveTotal,
-            _ => variable(name),
-        };
-        let transfer_input = |name: &str| match name {
-            "from" => FormulaInput::Origin,
-            "to" => FormulaInput::Destination,
-            _ => shared(name),
-        };
-        let state_input = |name: &str| match name {
-            "source" | "S" => FormulaInput::Origin,
-            "target" => FormulaInput::Destination,
-            _ => shared(name),
-        };
-
-        let (transfer, state): (Vec<_>, Vec<_>) = slots
-            .into_iter()
-            .map(|slot| {
-                (
-                    slot.transfer.map(|formula| formula.bind(transfer_input)),
-                    slot.state.map(|formula| formula.bind(state_input)),
-                )
-            })
-            .unzip();
-        Self {
-            transfer_by_edge: transfer.into_boxed_slice(),
-            state_by_edge: state.into_boxed_slice(),
+            _ => FormulaInput::Variable {
+                slot: self.sources.binary_search(&name).ok(),
+                name: name.to_string(),
+            },
         }
     }
+}
 
-    pub(crate) fn transfer(&self, edge: EdgeIndex) -> Option<&CompiledExpr<FormulaInput>> {
+impl<V> CompiledExpressions<V> {
+    pub(crate) fn new() -> Self {
+        Self { transfer_by_edge: Vec::new(), state_by_edge: Vec::new() }
+    }
+
+    /// Adds a transfer formula; edges must arrive in index order.
+    pub(crate) fn push_transfer(&mut self, edge: EdgeIndex, formula: CompiledExpr<V>) {
+        self.transfer_by_edge.resize_with(edge.value(), || None);
+        self.transfer_by_edge.push(Some(formula));
+    }
+
+    /// Adds a state formula; edges must arrive in index order.
+    pub(crate) fn push_state(&mut self, edge: EdgeIndex, formula: CompiledExpr<V>) {
+        self.state_by_edge.resize_with(edge.value(), || None);
+        self.state_by_edge.push(Some(formula));
+    }
+
+    /// Splits into transfer and state formulas, each by edge index.
+    pub(crate) fn into_parts(self) -> [Vec<Option<CompiledExpr<V>>>; 2] {
+        [self.transfer_by_edge, self.state_by_edge]
+    }
+
+    pub(crate) fn transfer(&self, edge: EdgeIndex) -> Option<&CompiledExpr<V>> {
         self.transfer_by_edge.get(edge.value()).and_then(Option::as_ref)
     }
 
-    pub(crate) fn state(&self, edge: EdgeIndex) -> Option<&CompiledExpr<FormulaInput>> {
+    pub(crate) fn state(&self, edge: EdgeIndex) -> Option<&CompiledExpr<V>> {
         self.state_by_edge.get(edge.value()).and_then(Option::as_ref)
     }
 }
 
 impl RoutingPlan {
-    /// Builds routing from slices that share one node order and one edge order.
-    /// `transfers` holds a projection for every resource edge.
-    pub(crate) fn from_checked(
-        nodes: &[CompiledNode],
+    /// Builds routing from slices that follow the node and edge order of `spec`.
+    fn from_checked(
+        spec: &ScenarioSpec,
+        node_ids: &[NodeId],
         edge_ids: &[EdgeId],
-        checked_edges: &[ScenarioEdge],
+        nodes: &[CompiledNode],
         edges: &[CompiledEdge],
-        transfers: Vec<Option<CompiledTransfer>>,
+        connections: &[ConnectionSpec],
     ) -> Self {
         // One bucket per control mode, in `TransferControl` order.
         let mut groups = vec![<[Vec<ResourceEdge>; 4]>::default(); nodes.len()];
@@ -444,16 +479,16 @@ impl RoutingPlan {
         let mut passive_state_triggers = Vec::new();
         let mut trigger_outputs_by_source = BTreeMap::<NodeIndex, Vec<TriggerTarget>>::new();
 
-        for (index, ((checked, edge), transfer)) in
-            checked_edges.iter().zip(edges).zip(transfers).enumerate()
+        for (index, ((spec_edge, edge), connection)) in
+            spec.edges.values().zip(edges).zip(connections).enumerate()
         {
-            if !checked.enabled() {
+            if !spec_edge.enabled {
                 continue;
             }
             let index = EdgeIndex::new(index);
             let CompiledEdge { source, target } = *edge;
-            let state = match (checked.connection(), transfer) {
-                (ConnectionSpec::Resource(resource), Some(transfer)) => {
+            let state = match connection {
+                ConnectionSpec::Resource(resource) => {
                     let target_control = control_mode(&nodes[target.0]);
                     let (controller, control) = match target_control {
                         TransferControl::PullAny | TransferControl::PullAll => {
@@ -469,14 +504,11 @@ impl RoutingPlan {
                         target: target.0,
                         token_size: resource.token_size(),
                         target_capacity: node_capacity(&nodes[target.0]),
-                        transfer,
+                        transfer: CompiledTransfer::from_checked(&spec_edge.transfer, node_ids),
                     });
                     continue;
                 }
-                (ConnectionSpec::State(state), _) => state,
-                (ConnectionSpec::Resource(_), None) => {
-                    unreachable!("every resource edge has a transfer projection")
-                }
+                ConnectionSpec::State(state) => state,
             };
             if matches!(state.role(), StateConnectionRole::Modifier)
                 && matches!(state.target(), StateTarget::Node)

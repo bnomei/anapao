@@ -530,6 +530,9 @@ impl ScenarioEdge {
         self.metadata.insert(k.into(), v.into());
         self
     }
+    pub(crate) fn into_connection(self) -> ConnectionSpec {
+        self.connection
+    }
     pub(crate) fn from_parts(
         id: EdgeId,
         from: NodeId,
