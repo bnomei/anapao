@@ -47,7 +47,6 @@ fn compile_scenario_owned(spec: ScenarioSpec) -> Result<CompiledScenario, SetupE
     Ok(CompiledScenario::from_checked(spec, graph))
 }
 
-/// Resolves every edge's endpoints to positions in the sorted `node_ids`.
 fn resolve_endpoints(
     spec: &ScenarioSpec,
     node_ids: &[&NodeId],
@@ -70,7 +69,6 @@ fn resolve_endpoints(
     let mut edges = Vec::with_capacity(spec.edges.len());
     let mut previous = None::<(&NodeId, NodeIndex)>;
     for (edge_id, edge) in &spec.edges {
-        // Edges of one source tend to sort next to each other.
         let source = match previous {
             Some((node_id, source)) if *node_id == edge.from => source,
             _ => resolve(edge_id, "from", &edge.from)?,
@@ -150,7 +148,6 @@ impl TryFrom<Scenario> for CompiledScenario {
     }
 }
 
-/// Converts the serde document into the immutable checked domain.
 pub(crate) fn check_scenario(spec: ScenarioSpec) -> Result<Scenario, SetupError> {
     let runtime = ExprRuntime::new();
     let compile = |formula: &str| runtime.compile(formula);
@@ -195,8 +192,7 @@ pub(crate) fn check_scenario(spec: ScenarioSpec) -> Result<Scenario, SetupError>
     Ok(Scenario::from_parts(spec, nodes, edges, ValidatedExpressions { transfer, state }))
 }
 
-/// Runs every graph check on a document. Both entry points go through here, so
-/// they report the same first error in the same words.
+// Checking and compilation must report the same first error.
 fn check_graph<F>(
     spec: &ScenarioSpec,
     compile_transfer: impl Fn(&str) -> Result<F, ExprError>,
@@ -661,8 +657,7 @@ fn validate_resource_connection_cycles(
     }
 }
 
-/// Walks sorted `(source, target)` arcs depth first, lowest node first, and returns
-/// the first cycle it closes, with the closing node at both ends.
+// Sorted arcs determine the first reported cycle. Its closing node appears at both ends.
 fn find_cycle(node_count: usize, arcs: &[(usize, usize)]) -> Option<Vec<usize>> {
     #[derive(Clone, Copy)]
     enum Visit {
@@ -671,7 +666,6 @@ fn find_cycle(node_count: usize, arcs: &[(usize, usize)]) -> Option<Vec<usize>> 
         Done,
     }
 
-    // Next arc to follow per node; its arcs end where another source begins.
     let mut next_arc = vec![arcs.len(); node_count];
     for (index, (source, _)) in arcs.iter().enumerate().rev() {
         next_arc[*source] = index;
@@ -984,7 +978,7 @@ fn validate_node_invariants(
     spec: &ScenarioSpec,
     resource_edges: impl Iterator<Item = (usize, CompiledEdge)>,
 ) -> Result<(), SetupError> {
-    // First inbound and outbound resource edge per node.
+    // Per node: (first inbound resource edge, first outbound resource edge).
     let mut links = vec![(None, None); spec.nodes.len()];
     for (index, edge) in resource_edges {
         links[edge.target.value()].0.get_or_insert(index);

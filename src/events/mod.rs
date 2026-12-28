@@ -283,14 +283,13 @@ pub fn sort_events_by_order(events: &mut [RunEvent]) {
     events.sort_by(|left, right| OrderKey::new(left).compare(&OrderKey::new(right)));
 }
 
-/// Borrows events in deterministic run/step/phase/ordinal order.
 pub(crate) fn events_in_order(events: &[RunEvent]) -> Vec<&RunEvent> {
     let mut keyed = events.iter().map(|event| (OrderKey::new(event), event)).collect::<Vec<_>>();
     keyed.sort_by(|(left, _), (right, _)| left.compare(right));
     keyed.into_iter().map(|(_, event)| event).collect()
 }
 
-/// Event order with its run index parsed: `run-2` sorts before `run-10`.
+// Run indices sort numerically: `run-2` precedes `run-10`.
 struct OrderKey<'a> {
     run_index: Option<u64>,
     order: &'a RunEventOrder,

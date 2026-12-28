@@ -34,17 +34,16 @@ use crate::types::{
 use crate::CompiledScenario;
 
 const VALUE_SCALE: f64 = 1_000_000.0;
-/// Largest magnitude whose product with [`VALUE_SCALE`] stays below 2^53.
+// Conservative bound for exact integer scaling below 2^53.
 const WHOLE_NUMBER_LIMIT: f64 = 9.0e9;
-/// 1.5 * 2^52: adding and subtracting it rounds a small value to an integer.
+// Adding 1.5 × 2^52 shifts small values to unit precision.
 const WHOLE_SNAP: f64 = 6_755_399_441_055_744.0;
-/// 2^52: floats this large have no fractional part.
+// All finite f64 values at or above 2^52 are integral.
 const FRACTION_LIMIT: f64 = 4_503_599_627_370_496.0;
 const VARIABLE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0001;
 const GATE_RNG_SALT: u64 = 0xA11C_E5E0_0023_0002;
 
 #[derive(Debug, Clone, PartialEq)]
-/// Mutable step-local inventory for one run: step counter and node values.
 pub(crate) struct EngineState {
     pub step: u64,
     pub node_values: Vec<f64>,
@@ -56,18 +55,16 @@ impl EngineState {
     }
 }
 
-/// Working memory of one run. A batch reuses it for all runs of its scenario.
+/// Run state reusable across seeds of the same compiled scenario.
 #[derive(Debug)]
 pub(crate) struct Workspace {
     state: EngineState,
     transfer_phase: TransferPhase,
     timeline: TimelineRuntimeState,
-    /// Last sample per variable source, in source-name order; `None` until first
-    /// sampled.
+    /// Latest samples in source-name order, initially `None`.
     variables: Vec<Option<f64>>,
-    /// What state connections add to each node at the end of a step.
+    /// Pending state-connection updates by node.
     deltas: Vec<f64>,
-    /// Whether the last run touched a random stream. If not, its seed had no effect.
     pub(crate) drew_random: bool,
 }
 
@@ -87,7 +84,6 @@ impl Workspace {
         }
     }
 
-    /// Returns to the state before the first step.
     fn reset(&mut self, compiled: &CompiledScenario) {
         self.state.step = 0;
         self.state.node_values.clear();
@@ -107,9 +103,8 @@ struct FullReportCollector<'a> {
     capture: &'a CaptureConfig,
     report: RunReport,
     last_captured_step: Option<u64>,
-    /// Selected nodes in node order.
     nodes: Vec<usize>,
-    /// Selected metrics' nodes and points, in metric-key order.
+    /// Series in metric-key order.
     series: Vec<(NodeIndex, Vec<SeriesPoint>)>,
     step_transfers: Vec<TransferRecord>,
     emit_transfers: bool,
@@ -187,7 +182,6 @@ impl RunCollector for FullReportCollector<'_> {
         }
         self.last_captured_step = Some(state.step);
 
-        // Every snapshot holds the same keys, so later ones copy the previous map.
         if !self.nodes.is_empty() {
             let node_values =
                 self.nodes.iter().map(|index| canonicalize_float(state.node_values[*index]));
@@ -211,7 +205,7 @@ impl RunCollector for FullReportCollector<'_> {
                 let value = value.filter(|_| selected(self.capture.variables(), name))?;
                 Some((name, canonicalize_float(value)))
             });
-            // The first refresh settles which variables ever get a value.
+            // The sampled key set is fixed after the first refresh.
             let values = match self.report.variable_snapshots.last() {
                 Some(previous) => {
                     map_with_values(&previous.values, sampled.map(|(_, value)| value))
@@ -290,11 +284,7 @@ impl RunCollector for FullReportCollector<'_> {
     }
 }
 
-/// Private compact batch result produced by the shared engine loop.
-///
-/// Unlike [`RunReport`], this deliberately has no snapshots, transfers, or
-/// identifiers. Batch aggregation needs only final metadata plus the metric
-/// observations, and parallel workers must not contend for shared metric keys.
+/// Run metadata and metric samples for batch aggregation.
 #[derive(Debug)]
 pub(crate) struct BatchSample {
     pub(crate) seed: u64,
@@ -303,26 +293,22 @@ pub(crate) struct BatchSample {
     pub(crate) rows: SampledRows,
 }
 
-/// Metric observations of one run: one row of values per captured step, with
-/// columns in [`ResolvedMetrics`] order.
+/// One row per captured step, with columns in [`ResolvedMetrics`] order.
 #[derive(Debug, Default)]
 pub(crate) struct SampledRows {
     pub(crate) steps: Vec<u64>,
     pub(crate) values: Vec<f64>,
-    /// Final value of every tracked metric, in metric-key order.
+    /// Final tracked values in metric-key order.
     pub(crate) finals: Vec<f64>,
 }
 
-/// Batch-only metric selection resolved from the immutable compiled plan before
-/// any seed starts, in metric-key order. Keeping this private prevents the
-/// compiled-plan lookup from leaking into the per-step compact collector path.
+/// Batch metric sources in metric-key order.
 #[derive(Debug)]
 pub(crate) struct ResolvedMetrics(Vec<(MetricKey, ResolvedMetricSource)>);
 
 #[derive(Debug, Clone, Copy)]
 enum ResolvedMetricSource {
-    /// Tracked metrics are rounded once as a metric and again when captured.
-    /// The second rounding can still move values beyond about 4.5e9.
+    // Capture must round tracked values again: rounding is not idempotent above ~4.5e9.
     Tracked(NodeIndex),
     Node(NodeIndex),
 }
@@ -428,7 +414,6 @@ impl VariableRuntimeState<'_> {
     }
 }
 
-/// Random stream that is seeded on its first use; most runs never draw.
 #[derive(Debug)]
 struct LazyRng {
     seed: u64,
@@ -450,13 +435,12 @@ struct GateRuntimeState {
     rng: LazyRng,
     /// Weighted round-robin history per gate node.
     balancers: BTreeMap<usize, Balancer>,
-    /// Weights and sampling table of each gate node's last weighted routing.
+    /// Last sampling table and its weights per gate.
     samplers: BTreeMap<usize, (LaneWeights, WeightedIndexSampler)>,
 }
 
 type LaneWeights = SmallVec<[f64; 8]>;
 
-/// Scores of the lanes one gate last routed through.
 #[derive(Debug, Default)]
 struct Balancer {
     edges: Vec<Option<EdgeIndex>>,
@@ -464,7 +448,7 @@ struct Balancer {
 }
 
 impl Balancer {
-    /// Takes over new lanes: ones that sat out keep no history, new ones start at zero.
+    // Only lanes present in consecutive passes retain their scores.
     fn follow(&mut self, lanes: &[GateRoutingLane]) {
         if self.edges.iter().copied().eq(lanes.iter().map(GateRoutingLane::edge)) {
             return;
@@ -480,8 +464,7 @@ impl Balancer {
         self.edges = edges;
     }
 
-    /// Whether `tokens` picks only ever produce small whole scores, which neither
-    /// rounding nor the tie margin can affect.
+    // Integral scores within the scaling bound need neither rounding nor tie tolerance.
     fn stays_whole(&self, lanes: &[GateRoutingLane], total_weight: f64, tokens: u64) -> bool {
         let largest = self.scores.iter().fold(0.0, |largest: f64, score| largest.max(score.abs()));
         largest + tokens as f64 * total_weight <= WHOLE_NUMBER_LIMIT
@@ -499,7 +482,6 @@ impl GateRuntimeState {
         }
     }
 
-    /// Resolves what every token of one routing pass shares: weights and tables.
     fn picker(
         &mut self,
         gate: usize,
@@ -556,27 +538,12 @@ impl GateRuntimeState {
     }
 }
 
-/// Picks one lane per token for a single routing pass of one gate.
 #[derive(Debug)]
 enum GatePicker<'a> {
-    /// No lane can ever be picked.
     Closed,
-    Balanced {
-        scores: &'a mut [f64],
-        total_weight: f64,
-        /// See [`Balancer::stays_whole`].
-        whole: bool,
-    },
-    Percent {
-        chance: ChanceSampler,
-        edge: usize,
-        drop: usize,
-        rng: &'a mut BaseRng,
-    },
-    Weighted {
-        sampler: &'a WeightedIndexSampler,
-        rng: &'a mut BaseRng,
-    },
+    Balanced { scores: &'a mut [f64], total_weight: f64, whole: bool },
+    Percent { chance: ChanceSampler, edge: usize, drop: usize, rng: &'a mut BaseRng },
+    Weighted { sampler: &'a WeightedIndexSampler, rng: &'a mut BaseRng },
 }
 
 impl GatePicker<'_> {
@@ -600,7 +567,7 @@ impl GatePicker<'_> {
     }
 }
 
-/// Adds every lane's weight to its score and returns the first highest one.
+// Lane order breaks score ties.
 fn heaviest_lane(scores: &mut [f64], lanes: &[GateRoutingLane]) -> Option<usize> {
     let mut selected = None;
     let mut selected_score = f64::NEG_INFINITY;
@@ -614,7 +581,6 @@ fn heaviest_lane(scores: &mut [f64], lanes: &[GateRoutingLane]) -> Option<usize>
     selected
 }
 
-/// Does the same as [`heaviest_lane`] for scores that [stay whole](Balancer::stays_whole).
 fn heaviest_whole_lane(scores: &mut [f64], lanes: &[GateRoutingLane]) -> Option<usize> {
     let mut highest = f64::NEG_INFINITY;
     for (score, lane) in scores.iter_mut().zip(lanes) {
@@ -647,18 +613,16 @@ enum GateRoutingMode {
     Chance,
 }
 
-/// Release bookkeeping for one delay or queue node.
 #[derive(Debug)]
 struct TimelineEntry {
     node: NodeIndex,
     kind: TimelineNodeKind,
-    /// Delay arrivals as `(ready_step, amount)`. A node has one fixed delay, so
-    /// ready steps never decrease and matured entries sit at the front.
+    /// Fixed delay keeps `(ready_step, amount)` entries in release order.
     scheduled: VecDeque<(u64, f64)>,
     ready: f64,
     /// Queue arrivals held back until the step ends.
     incoming: f64,
-    /// What this node may still release in the current step.
+    /// Remaining release allowance for this step.
     budget: f64,
 }
 
@@ -673,7 +637,6 @@ impl TimelineEntry {
     }
 }
 
-/// Delay and queue nodes of one run, in plan order.
 #[derive(Debug)]
 struct TimelineRuntimeState {
     entries: Vec<TimelineEntry>,
@@ -744,7 +707,6 @@ impl TimelineRuntimeState {
         }
     }
 
-    /// Returns what the delay or queue at `slot` may still release of `held`.
     fn releasable(&self, slot: usize, held: f64) -> f64 {
         let budget = canonicalize_float(self.entries[slot].budget.max(0.0));
         canonicalize_float(held.max(0.0).min(budget))
@@ -790,7 +752,6 @@ fn sample_variable_source(source: &VariableSourceSpec, rng: &mut LazyRng) -> Opt
     }
 }
 
-/// Receives live events; runs without a listener skip building them.
 type EmitEvent<'a> = &'a mut dyn FnMut(RunEvent) -> Result<(), RunError>;
 
 /// Advances one run from init to completion without streaming events.
@@ -826,9 +787,7 @@ pub(crate) fn run_single_streaming_for_assertions(
     run_single_internal(compiled, config, run_id, true, Some(&mut emit))
 }
 
-/// Runs one batch seed through the shared transition loop without allocating a
-/// full [`RunReport`]. The batch entry point validates `aggregation` once before
-/// calling this helper for individual seeds. `buffer` only donates its capacity.
+/// Runs one seed with prevalidated aggregation settings and clears `buffer` for reuse.
 pub(crate) fn run_batch_sample(
     compiled: &CompiledScenario,
     config: &RunConfig,
@@ -1032,11 +991,10 @@ impl StepTriggers {
     }
 }
 
-/// Step-local transfer bookkeeping, allocated once per run.
 #[derive(Debug)]
 struct TransferPhase {
     triggers: StepTriggers,
-    /// Step in which each controller's groups last fired, by group position.
+    /// Last firing step by controller and group position.
     settled: Vec<[u64; 4]>,
 }
 
@@ -1069,12 +1027,7 @@ impl TransferPhase {
     }
 }
 
-/// Applies resource transfers for one step, iterating control groups to a fixpoint.
-///
-/// A single forward pass over the controllers cannot fire a passive controller
-/// that sorts *before* the gate that triggers it mid-step. Triggers only grow
-/// within a step and settled groups never fire twice, so another pass can change
-/// something only when the last one raised a new trigger.
+// A new trigger can activate an earlier controller. Each group fires at most once per step.
 #[allow(clippy::too_many_arguments)]
 fn apply_edge_transfers(
     compiled: &CompiledScenario,
@@ -1137,7 +1090,6 @@ fn apply_edge_transfers(
     Ok(())
 }
 
-/// What every transfer of one step shares besides the node values it moves.
 struct TransferContext<'a, C> {
     compiled: &'a CompiledScenario,
     variables: &'a [Option<f64>],
@@ -1147,8 +1099,6 @@ struct TransferContext<'a, C> {
 }
 
 impl<C: RunCollector> TransferContext<'_, C> {
-    /// Returns what the source can give right now: delay and queue nodes only
-    /// offer what they release this step.
     fn available(&self, state: &EngineState, edge: &ResourceEdge) -> f64 {
         let held = state.node_values[edge.source];
         match edge.source_timeline {
@@ -1157,8 +1107,7 @@ impl<C: RunCollector> TransferContext<'_, C> {
         }
     }
 
-    /// Moves `transfer` along `edge`, clipped to what the target can still hold.
-    /// The un-accepted remainder stays at the source, modelling backpressure.
+    // Backpressure leaves any excess at the source.
     fn apply(
         &mut self,
         state: &mut EngineState,
@@ -1236,10 +1185,7 @@ fn apply_any_edge_group<C: RunCollector>(
     Ok(acted)
 }
 
-/// All-or-nothing transfer group: skips zero-request edges instead of aborting.
-///
-/// A zero quantized request means a trivially empty edge (zero fraction / scaled),
-/// not failure. Atomicity is still enforced over the remaining non-zero plans.
+// Atomicity applies only to nonzero quantized requests.
 fn apply_all_edge_group<C: RunCollector>(
     context: &mut TransferContext<'_, C>,
     state: &mut EngineState,
@@ -1251,7 +1197,6 @@ fn apply_all_edge_group<C: RunCollector>(
         requested: f64,
     }
     let mut plans = SmallVec::<[(&ResourceEdge, f64, f64); 8]>::new();
-    // A push group has one source and pull groups have few, so a scan beats a map.
     let mut demands = SmallVec::<[SourceDemand; 4]>::new();
 
     for edge in edges {
@@ -1526,12 +1471,10 @@ fn clamp_transfer_amount(token_size: f64, from_value: f64, requested: f64) -> f6
         return 0.0;
     }
 
-    // Neither side is NaN here, which `f64::min` would spend extra work on.
     let bounded = if requested < available { requested } else { available };
     quantize_requested_amount(token_size, bounded)
 }
 
-/// Rounds a request down to whole tokens and returns the amount they carry.
 fn quantize_requested_amount(token_size: f64, requested: f64) -> f64 {
     if !requested.is_finite() || requested <= 0.0 {
         return 0.0;
@@ -1541,7 +1484,6 @@ fn quantize_requested_amount(token_size: f64, requested: f64) -> f64 {
         return requested;
     }
 
-    // Positive floor without a library call; larger values are already whole.
     let tokens = requested / token_size;
     let tokens = if tokens < FRACTION_LIMIT { tokens as i64 as f64 } else { tokens };
     if tokens <= 0.0 {
@@ -1551,7 +1493,6 @@ fn quantize_requested_amount(token_size: f64, requested: f64) -> f64 {
     canonicalize_float(tokens * token_size)
 }
 
-/// Everything one formula evaluation can read.
 #[derive(Debug, Clone, Copy)]
 struct FormulaScope<'a> {
     compiled: &'a CompiledScenario,
@@ -1562,7 +1503,6 @@ struct FormulaScope<'a> {
 }
 
 impl FormulaScope<'_> {
-    /// Returns `None` for a name without a value.
     fn read(&self, input: &FormulaInput) -> Option<f64> {
         let value = match input {
             FormulaInput::Origin => self.origin,
@@ -1607,7 +1547,6 @@ fn evaluate_formula(
     Ok(canonicalize_float(value))
 }
 
-/// Pairs the tracked metric keys with their current values.
 fn tracked_metric_values<'a>(
     compiled: &'a CompiledScenario,
     state: &'a EngineState,
@@ -1620,8 +1559,7 @@ fn metric_map(compiled: &CompiledScenario, state: &EngineState) -> BTreeMap<Metr
     tracked_metric_values(compiled, state).map(|(metric, value)| (metric.clone(), value)).collect()
 }
 
-/// Pairs the keys of `map` with new values, given in key order. Copying a map is
-/// cheaper than building one from its keys.
+/// Requires one replacement value per key in map order.
 pub(crate) fn map_with_values<K: Clone + Ord>(
     map: &BTreeMap<K, f64>,
     values: impl IntoIterator<Item = f64>,
@@ -1779,8 +1717,6 @@ fn selected<T: Ord>(selection: &Selection<T>, value: &T) -> bool {
         || matches!(selection, Selection::Only(values) if values.contains(value))
 }
 
-/// Whether this is a whole number that survives scaling exactly, so rounding
-/// cannot change it. Token flow is almost entirely such numbers.
 fn is_small_whole(value: f64) -> bool {
     value.abs() <= WHOLE_NUMBER_LIMIT && (value + WHOLE_SNAP) - WHOLE_SNAP == value
 }

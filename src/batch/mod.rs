@@ -33,7 +33,6 @@ pub(crate) fn run_batch(
     let mut runs = Vec::<BatchRunSummary>::new();
     let mut add = |sample: BatchSample| {
         aggregate.add(&sample.rows, metrics.len());
-        // Every run reports the same metrics, so later maps copy the previous one.
         let finals = sample.rows.finals.iter().copied();
         let final_metrics = match runs.last() {
             Some(previous) => map_with_values(&previous.final_metrics, finals),
@@ -50,14 +49,14 @@ pub(crate) fn run_batch(
         sample.rows
     };
 
-    // Sums depend on addition order, so samples are always folded by run index.
+    // Fold in run-index order for reproducible floating-point sums.
     match execution_mode {
         ExecutionMode::SingleThread => {
             let mut workspace = Workspace::new(compiled);
             let mut buffer = SampledRows::default();
             let mut last = (false, 0);
             for run_index in 0..config.runs {
-                // A run that drew no random number repeats exactly under any seed.
+                // Runs without RNG draws are seed-independent.
                 let sample = if run_index > 0 && !workspace.drew_random {
                     let (completed, steps_executed) = last;
                     let seed = derive_run_seed(config.base_seed, run_index);
@@ -155,7 +154,7 @@ fn resolved_execution_mode(requested: &ExecutionMode) -> ExecutionMode {
     }
 }
 
-/// Per-step sums over all folded runs, one row per distinct step in step order.
+/// Aggregate rows ordered by capture step.
 #[derive(Debug, Default)]
 struct AggregateRows {
     steps: Vec<u64>,
@@ -166,8 +165,7 @@ struct AggregateRows {
 
 impl AggregateRows {
     fn add(&mut self, sample: &SampledRows, columns: usize) {
-        // Runs share one schedule, so the next row is nearly always the match.
-        // Only terminal steps that fall off the stride land somewhere else.
+        // Terminal steps can fall between scheduled captures.
         let mut row = 0;
         for (step, values) in sample.steps.iter().zip(sample.values.chunks_exact(columns.max(1))) {
             if self.steps.get(row) != Some(step) {

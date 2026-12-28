@@ -22,9 +22,6 @@ macro_rules! define_identifier {
     ($name:ident, $kind:literal) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[doc = concat!("Validated ", $kind, " wrapper used in persisted/session-facing APIs.")]
-        ///
-        /// Clones share one allocation: runs copy identifiers into every snapshot,
-        /// transfer record and event.
         pub struct $name(Arc<str>);
 
         impl Serialize for $name {
@@ -82,7 +79,6 @@ macro_rules! define_identifier {
             }
         }
 
-        // Part of the public API, like `TryFrom<String>` below.
         #[allow(clippy::try_from_instead_of_from_str)]
         impl TryFrom<&str> for $name {
             type Error = IdentifierError;

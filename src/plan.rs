@@ -25,9 +25,8 @@ struct ExecutionPlan {
     source_spec: ScenarioSpec,
     node_ids: Box<[NodeId]>,
     edge_ids: Box<[EdgeId]>,
-    /// Rounded starting value of every node.
     initial_values: Box<[f64]>,
-    /// Source nodes that produce, with their rounded output per step.
+    /// Rounded per-step output by source node.
     generators: Box<[(NodeIndex, f64)]>,
     timeline_nodes: Box<[TimelineNode]>,
     expressions: CompiledExpressions,
@@ -36,8 +35,7 @@ struct ExecutionPlan {
     end_conditions: Box<[EndCondition]>,
 }
 
-/// What graph checking learned about a scenario, in the node and edge order of its
-/// source document. `F` is the form its formulas were compiled to.
+/// Validated graph in scenario order, parameterized by formula representation.
 pub(crate) struct CheckedGraph<F> {
     pub(crate) behaviors: Vec<NodeBehavior>,
     pub(crate) connections: Vec<ConnectionSpec>,
@@ -45,26 +43,24 @@ pub(crate) struct CheckedGraph<F> {
     pub(crate) expressions: CompiledExpressions<F>,
 }
 
-/// Formulas by edge index. Edges past the last formula have no slot.
+/// Append formulas in increasing edge order. Trailing empty slots are omitted.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CompiledExpressions<F = Program<FormulaInput>> {
     transfer_by_edge: Vec<Option<F>>,
     state_by_edge: Vec<Option<F>>,
 }
 
-/// Resolves formula variable names against one scenario's variable sources.
 pub(crate) struct FormulaNames<'a> {
-    /// Source names in map order, so a name's position is its slot.
+    /// Positions match the runtime variable slots.
     sources: Vec<&'a str>,
 }
 
-/// What a formula variable reads while a step runs.
+/// Runtime binding for a formula variable.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FormulaInput {
-    /// Value of the edge's source node: `from` in transfers, `source` and `S` in
-    /// state formulas.
+    /// `from` in transfers; `source` or `S` in state formulas.
     Origin,
-    /// Value of the edge's target node: `to` in transfers, `target` in state formulas.
+    /// `to` in transfers; `target` in state formulas.
     Destination,
     Available,
     Step,
@@ -74,11 +70,10 @@ pub(crate) enum FormulaInput {
     PositiveTotal,
     /// Scenario variable by position in the ordered source map.
     Variable(usize),
-    /// Name nothing defines, which fails once it is read.
+    /// Undefined names fail only on access.
     Undefined(Box<str>),
 }
 
-/// End condition whose metric and node references are resolved to positions.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum EndCondition {
     MaxSteps { steps: u64 },
@@ -108,18 +103,15 @@ pub(crate) enum TriggerTarget {
     Edge(EdgeIndex),
 }
 
-/// One node that can act in the transfer phase, with its resource groups in
-/// [`TransferControl`] order. Trigger gates own no groups but still act.
+/// Transfer groups in [`TransferControl`] order. Trigger gates can fire without groups.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Controller {
     pub(crate) node: NodeIndex,
     pub(crate) fires: FireRule,
-    /// Whether acting raises this node's trigger outputs.
     pub(crate) is_trigger_source: bool,
     pub(crate) groups: Box<[ControlGroup]>,
 }
 
-/// When a controller may fire within a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FireRule {
     EveryStep,
@@ -128,7 +120,6 @@ pub(crate) enum FireRule {
     Never,
 }
 
-/// A delay or queue node, which releases what it holds over time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimelineNode {
     pub(crate) node: NodeIndex,
@@ -145,19 +136,17 @@ pub(crate) enum TimelineNodeKind {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ControlGroup {
     pub(crate) control: TransferControl,
-    /// Whether a gate deals this group out token by token.
     pub(crate) routes_tokens: bool,
     pub(crate) edges: Box<[ResourceEdge]>,
 }
 
-/// Everything a transfer reads about its edge, kept together because every step
-/// walks these. The source and target nodes always differ in a checked graph.
+/// Resource transfer between distinct nodes in a checked graph.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResourceEdge {
     pub(crate) index: EdgeIndex,
     pub(crate) source: usize,
     pub(crate) target: usize,
-    /// Positions among the timeline nodes when an end is a delay or queue.
+    /// Timeline slots exist only for delay and queue endpoints.
     pub(crate) source_timeline: Option<usize>,
     pub(crate) target_timeline: Option<usize>,
     pub(crate) token_size: f64,
@@ -168,9 +157,9 @@ pub(crate) struct ResourceEdge {
 /// Resolved routing data used unchanged by every run.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RoutingPlan {
-    /// Acting nodes in node-index order; every other node is a transfer no-op.
+    /// Controllers in node-index order.
     controllers: Box<[Controller]>,
-    /// Enabled modifier edges that write their target node, in edge order.
+    /// Enabled node modifiers in edge order.
     node_modifiers: Box<[(EdgeIndex, CompiledEdge)]>,
     passive_state_triggers: Box<[(NodeIndex, Box<[TriggerTarget]>)]>,
     trigger_outputs_by_source: BTreeMap<NodeIndex, Box<[TriggerTarget]>>,
@@ -180,7 +169,7 @@ pub(crate) struct RoutingPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MetricPlan {
     tracked: Box<[MetricKey]>,
-    /// Node behind each tracked metric.
+    /// Node indices aligned with `tracked`.
     tracked_nodes: Box<[NodeIndex]>,
 }
 
@@ -190,25 +179,13 @@ pub(crate) struct CompiledEdge {
     pub(crate) target: NodeIndex,
 }
 
-/// Transfer projection used by the engine after checked compilation.
-///
-/// Constants are resolved here, so execution never repairs an invalid DTO value,
-/// branches around division by zero or rounds the same amount twice.
+/// Validated transfer with precomputed fractions and rounded fixed amounts.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CompiledTransfer {
-    /// Amount rounded like every value a run stores.
-    Fixed {
-        amount: f64,
-    },
-    /// Numerator over denominator.
-    Fraction {
-        share: f64,
-    },
+    Fixed { amount: f64 },
+    Fraction { share: f64 },
     Remaining,
-    MetricScaled {
-        node: NodeIndex,
-        factor: f64,
-    },
+    MetricScaled { node: NodeIndex, factor: f64 },
     Expression,
 }
 
@@ -247,7 +224,6 @@ impl CompiledScenario {
         self.0.edge_ids.len()
     }
 
-    /// Lays out a scenario whose graph passed every check.
     pub(crate) fn from_checked(
         source_spec: ScenarioSpec,
         graph: CheckedGraph<Program<FormulaInput>>,
@@ -377,7 +353,7 @@ impl EdgeIndex {
     }
 }
 
-/// Finds a name among sorted node IDs.
+/// Requires sorted node IDs.
 pub(crate) fn node_position(node_ids: &[impl AsRef<str>], name: &str) -> Option<usize> {
     node_ids.binary_search_by(|node_id| node_id.as_ref().cmp(name)).ok()
 }
@@ -388,7 +364,6 @@ fn checked_metric_node(node_ids: &[NodeId], metric: &MetricKey) -> NodeIndex {
 }
 
 impl CompiledTransfer {
-    /// Projects a transfer that passed every graph check.
     fn from_checked(transfer: &TransferSpec, node_ids: &[NodeId]) -> Self {
         match transfer {
             TransferSpec::Fixed { amount } => Self::Fixed { amount: canonicalize_float(*amount) },
@@ -439,7 +414,6 @@ impl<'a> FormulaNames<'a> {
         Self { sources: variables.sources.keys().map(String::as_str).collect() }
     }
 
-    /// Resolves a name used in a transfer formula.
     pub(crate) fn transfer(&self, name: &str) -> FormulaInput {
         match name {
             "from" => FormulaInput::Origin,
@@ -448,7 +422,6 @@ impl<'a> FormulaNames<'a> {
         }
     }
 
-    /// Resolves a name used in a state formula.
     pub(crate) fn state(&self, name: &str) -> FormulaInput {
         match name {
             "source" | "S" => FormulaInput::Origin,
@@ -478,19 +451,16 @@ impl<F> CompiledExpressions<F> {
         Self { transfer_by_edge: Vec::new(), state_by_edge: Vec::new() }
     }
 
-    /// Adds a transfer formula; edges must arrive in index order.
     pub(crate) fn push_transfer(&mut self, edge: EdgeIndex, formula: F) {
         self.transfer_by_edge.resize_with(edge.value(), || None);
         self.transfer_by_edge.push(Some(formula));
     }
 
-    /// Adds a state formula; edges must arrive in index order.
     pub(crate) fn push_state(&mut self, edge: EdgeIndex, formula: F) {
         self.state_by_edge.resize_with(edge.value(), || None);
         self.state_by_edge.push(Some(formula));
     }
 
-    /// Splits into transfer and state formulas, each by edge index.
     pub(crate) fn into_parts(self) -> [Vec<Option<F>>; 2] {
         [self.transfer_by_edge, self.state_by_edge]
     }
@@ -660,10 +630,7 @@ fn fire_rule(node: &NodeBehavior) -> FireRule {
     }
 }
 
-/// Returns the configured capacity of a capacity-bounded target node. Both Pool
-/// and Queue nodes treat `capacity` as a hard upper bound on the value they store
-/// (validation rejects an over-capacity initial value for each), so both are
-/// enforced at runtime. Other node kinds have no stored-value capacity.
+/// Only pools and queues bound stored values by capacity.
 fn node_capacity(node: &NodeBehavior) -> Option<u64> {
     match node {
         NodeBehavior::Pool(config) => config.capacity(),

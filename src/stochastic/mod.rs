@@ -197,7 +197,6 @@ pub fn sample_from_matrix(values: &[Vec<f64>], rng: &mut BaseRng) -> Result<f64,
     Ok(row[col_index])
 }
 
-/// Weighted index distribution for repeated draws; a single weight never draws.
 #[derive(Debug)]
 pub(crate) struct WeightedIndexSampler(Option<WeightedAliasIndex<f64>>);
 
@@ -207,7 +206,6 @@ impl WeightedIndexSampler {
     }
 }
 
-/// Validates positive weights and builds their sampler.
 pub(crate) fn weighted_index_sampler(weights: &[f64]) -> Result<WeightedIndexSampler, SetupError> {
     if weights.is_empty() {
         return Err(invalid_parameter(
@@ -238,12 +236,12 @@ pub(crate) fn weighted_index_sampler(weights: &[f64]) -> Result<WeightedIndexSam
     Ok(WeightedIndexSampler(Some(distribution)))
 }
 
-/// Samples one index according to positive weights.
+/// Samples an index from nonempty, finite, positive weights.
+/// A single weight returns index zero without advancing the RNG.
 pub fn sample_weighted_index(weights: &[f64], rng: &mut BaseRng) -> Result<usize, SetupError> {
     Ok(weighted_index_sampler(weights)?.sample(rng))
 }
 
-/// Percent chance for repeated draws; a certain outcome never draws.
 #[derive(Debug)]
 pub(crate) enum ChanceSampler {
     Certain(bool),
@@ -259,7 +257,6 @@ impl ChanceSampler {
     }
 }
 
-/// Validates a percent chance in `[0, +inf)` and builds its sampler.
 pub(crate) fn chance_sampler(percent: f64) -> Result<ChanceSampler, SetupError> {
     if !percent.is_finite() || percent < 0.0 {
         return Err(invalid_parameter(
@@ -280,7 +277,8 @@ pub(crate) fn chance_sampler(percent: f64) -> Result<ChanceSampler, SetupError> 
     })
 }
 
-/// Samples a boolean outcome from a percent chance in `[0, +inf)`.
+/// Samples a finite, nonnegative percentage. Zero always returns `false` and
+/// values of 100 or more always return `true`, both without advancing the RNG.
 pub fn sample_chance_percent(percent: f64, rng: &mut BaseRng) -> Result<bool, SetupError> {
     Ok(chance_sampler(percent)?.sample(rng))
 }

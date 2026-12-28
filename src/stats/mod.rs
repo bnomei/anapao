@@ -142,7 +142,7 @@ pub fn percentile_sorted(sorted_values: &[f64], percentile: f64) -> Option<f64> 
     Some(interpolated_percentile(sorted_values, percentile))
 }
 
-/// [`percentile_sorted`] for values already known to be finite, sorted and non-empty.
+// Requires nonempty, sorted, finite samples.
 fn interpolated_percentile(sorted_values: &[f64], percentile: f64) -> f64 {
     let rank = (percentile / 100.0) * (sorted_values.len() - 1) as f64;
     let lower_index = rank.floor() as usize;
@@ -177,7 +177,7 @@ pub fn mean_confidence_interval(
     Some(confidence_interval(summary.n, summary.mean, summary.variance, confidence_level))
 }
 
-/// Confidence interval around the mean of `n` samples with this population variance.
+// Uses population variance.
 fn confidence_interval(
     n: usize,
     mean: f64,
@@ -267,7 +267,7 @@ pub fn prediction_indicators_by_metric(
     prediction_indicators_by_metric_with_confidence(values_by_metric, ConfidenceLevel::P95)
 }
 
-/// Distance between the means of the first and second half of non-empty values.
+// Equal windows exclude the middle sample for odd lengths.
 fn leading_trailing_delta(values: &[f64]) -> f64 {
     if values.len() == 1 {
         return 0.0;

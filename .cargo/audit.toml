@@ -1,5 +1,4 @@
 [advisories]
-# chrono and chrono-tz are unmaintained and have no fixed release. They are only
-# reached through polars (`analysis-polars` feature). Remove both entries once
-# polars drops chrono: https://github.com/pola-rs/polars/pull/29110
+# Unmaintained chrono and chrono-tz via analysis-polars.
+# Remove when Polars drops them: https://github.com/pola-rs/polars/pull/29110
 ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0555"]

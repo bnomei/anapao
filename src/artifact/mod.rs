@@ -318,7 +318,6 @@ fn write_events_jsonl(path: &Path, events: &[&RunEvent]) -> Result<(), ArtifactE
     writer.flush().map_err(|source| ArtifactError::io(path_to_string(path), source))
 }
 
-/// Writes CSV files through one reused row buffer.
 struct CsvWriter<'a> {
     path: &'a Path,
     file: BufWriter<File>,
@@ -334,7 +333,7 @@ impl<'a> CsvWriter<'a> {
         Ok(writer)
     }
 
-    /// Appends a field that needs no quoting.
+    // Callers must escape fields that require quoting.
     fn field(&mut self, value: &str) -> &mut Self {
         self.row.extend_from_slice(value.as_bytes());
         self.row.push(b',');
@@ -432,7 +431,6 @@ fn write_summary_csv(
     csv.finish()
 }
 
-/// Quotes a CSV field when it holds a separator, quote or line break.
 fn encode_csv_field(value: &str) -> Cow<'_, str> {
     if value.bytes().any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r')) {
         Cow::Owned(format!("\"{}\"", value.replace('"', "\"\"")))
@@ -527,7 +525,7 @@ fn events_are_sorted_by_order(events: &[RunEvent]) -> bool {
     events.windows(2).all(|window| window[0].order() <= window[1].order())
 }
 
-/// Writes the JSON of [`crate::types::HistoryIndexReport`] straight from the events.
+/// Borrowed JSON representation of [`crate::types::HistoryIndexReport`].
 #[derive(Serialize)]
 struct HistoryIndex<'a> {
     scenario_id: &'a ScenarioId,
@@ -539,7 +537,7 @@ struct HistoryEntries<'a>(&'a [&'a RunEvent]);
 
 impl Serialize for HistoryEntries<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        /// Mirrors [`crate::types::HistoryIndexEntry`].
+        // Keep fields aligned with HistoryIndexEntry.
         #[derive(Serialize)]
         struct Entry<'a> {
             event_index: u64,
@@ -571,7 +569,7 @@ impl Serialize for HistoryEntries<'_> {
     }
 }
 
-/// Writes the JSON of [`crate::types::ReplayIndexReport`] without copying run IDs.
+/// Borrowed JSON representation of [`crate::types::ReplayIndexReport`].
 #[derive(Serialize)]
 struct ReplayIndex<'a> {
     scenario_id: &'a ScenarioId,
@@ -615,8 +613,7 @@ fn prediction_summary_report(
         left.run_index.cmp(&right.run_index).then_with(|| left.seed.cmp(&right.seed))
     });
 
-    // Runs of one batch list the same metrics in the same order, so each run walks
-    // the sorted columns in step instead of searching them per value.
+    // Batch runs share a common metric-key order.
     let mut columns = Vec::<(&MetricKey, Vec<f64>)>::new();
     for run in ordered_runs {
         let mut at = 0;

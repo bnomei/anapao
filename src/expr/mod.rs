@@ -44,14 +44,12 @@ pub(crate) struct CompiledExpr {
 }
 
 impl CompiledExpr {
-    /// Flattens the expression, turning each variable name into a caller's input.
     pub(crate) fn program<V>(&self, variable: impl Fn(&str) -> V) -> Program<V> {
         let mut builder = ProgramBuilder::new(variable);
         self.ast.rebuild(&mut builder);
         builder.finish()
     }
 
-    /// Evaluates the expression, reading each variable through `resolve`.
     pub(crate) fn evaluate(
         &self,
         mut resolve: impl FnMut(&String) -> Result<f64, ExprError>,
@@ -60,12 +58,11 @@ impl CompiledExpr {
     }
 }
 
-/// Expression flattened to postfix order for the run loop. Evaluates to the same
-/// values and errors as its [`CompiledExpr`], without recursion or name lookups.
+/// Postfix expression with bound inputs and the evaluation order of [`CompiledExpr`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Program<V> {
     ops: Box<[Op<V>]>,
-    /// Most values the stack ever holds.
+    /// Maximum operand stack depth.
     depth: usize,
 }
 
@@ -75,24 +72,18 @@ enum Op<V> {
     Variable(V),
     Negate,
     Binary(BinaryOp),
-    /// Binary operation whose right side is a constant or variable, not the stack top.
     BinaryNumber(BinaryOp, f64),
     BinaryVariable(BinaryOp, V),
-    Call {
-        name: Function,
-        args: usize,
-    },
+    Call { name: Function, args: usize },
 }
 
 impl<V> Program<V> {
-    /// Parses an expression, turning each variable name into a caller's input.
     pub(crate) fn parse(expression: &str, variable: impl Fn(&str) -> V) -> Result<Self, ExprError> {
         let mut builder = ProgramBuilder::new(variable);
         parse(expression, &mut builder)?;
         Ok(builder.finish())
     }
 
-    /// Evaluates the program, reading each variable through `resolve`.
     pub(crate) fn evaluate(
         &self,
         resolve: impl Fn(&V) -> Result<f64, ExprError>,
@@ -222,7 +213,6 @@ enum Expr {
 }
 
 impl Expr {
-    /// Replays this expression into another builder, as if it were parsed again.
     fn rebuild<B: Builder>(&self, builder: &mut B) -> B::Node {
         match self {
             Expr::Number(value) => builder.number(*value),
@@ -244,7 +234,7 @@ impl Expr {
     }
 }
 
-/// Receives the parts of an expression as they are parsed, operands first.
+/// Operand-first construction shared by the syntax tree and postfix program.
 trait Builder {
     type Node;
 
@@ -281,8 +271,7 @@ impl Builder for TreeBuilder {
     }
 }
 
-/// Emits postfix operations; the nodes themselves carry nothing. Operations on
-/// constants are computed here unless they fail, which must wait for evaluation.
+// Failed constant folds must preserve the original operation for runtime error ordering.
 struct ProgramBuilder<V, F> {
     variable: F,
     ops: Vec<Op<V>>,
@@ -295,8 +284,6 @@ impl<V, F: Fn(&str) -> V> ProgramBuilder<V, F> {
         Self { variable, ops: Vec::new(), len: 0, depth: 0 }
     }
 
-    /// Replaces the last `operands` operations with `result` if all are constants.
-    /// An operand that ends in a number is nothing but that number.
     fn fold(
         &mut self,
         operands: usize,
@@ -323,7 +310,6 @@ impl<V, F: Fn(&str) -> V> ProgramBuilder<V, F> {
         true
     }
 
-    /// Appends an operation that replaces `operands` stack values with its result.
     fn emit(&mut self, op: Op<V>, operands: usize) {
         self.ops.push(op);
         self.len = self.len - operands + 1;
@@ -387,8 +373,7 @@ impl<V, F: Fn(&str) -> V> Builder for ProgramBuilder<V, F> {
     }
 }
 
-/// Called function, resolved while parsing. Unknown names stay valid until they
-/// are evaluated, after their arguments.
+// Unknown functions fail after argument evaluation.
 #[derive(Clone, PartialEq)]
 enum Function {
     Log,
@@ -472,7 +457,6 @@ enum BinaryOp {
     LessEqual,
     Equal,
     NotEqual,
-    /// `min` and `max` calls with two arguments; only programs treat them as operators.
     Min,
     Max,
 }
@@ -677,7 +661,6 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Parses an expression into `builder` and returns the node for the whole of it.
 fn parse<B: Builder>(expression: &str, builder: &mut B) -> Result<B::Node, ExprError> {
     let trimmed = expression.trim();
     if trimmed.is_empty() {
@@ -914,7 +897,7 @@ impl Function {
             Function::Min => binary("min", args, f64::min),
             Function::Max => binary("max", args, f64::max),
             Function::Pow => binary("pow", args, f64::powf),
-            // `f64::clamp` panics if min > max; normalize so inverted expr args never panic.
+            // `f64::clamp` panics on inverted bounds.
             Function::Clamp => {
                 ternary("clamp", args, |value, a, b| value.clamp(a.min(b), a.max(b)))
             }
