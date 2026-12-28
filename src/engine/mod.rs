@@ -409,7 +409,9 @@ impl VariableRuntimeState<'_> {
     }
 
     fn refresh_for_step(&mut self, _step: u64) {
-        if matches!(self.config.update_timing, VariableUpdateTiming::EveryStep) {
+        if !self.values.is_empty()
+            && matches!(self.config.update_timing, VariableUpdateTiming::EveryStep)
+        {
             self.refresh_all();
         }
     }
@@ -946,7 +948,9 @@ fn run_collected<C: RunCollector>(
             }
         }
         timeline.finalize_step();
-        apply_state_connections(compiled, state, variables.values, deltas)?;
+        if !deltas.is_empty() {
+            apply_state_connections(compiled, state, variables.values, deltas)?;
+        }
         state.step = attempted_step;
         if let Some(emit_event) = emit_event.as_mut() {
             emit_metric_snapshots(run_id, compiled, state, emit_event)?;
