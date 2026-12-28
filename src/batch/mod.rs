@@ -29,18 +29,31 @@ pub(crate) fn run_batch(
     let metrics = resolve_aggregation_metrics(compiled, &config.run_template.aggregation)?;
     let execution_mode = resolved_execution_mode(&config.execution_mode);
     let mut aggregate = AggregateRows::default();
-    let mut runs = Vec::new();
+    let mut runs = Vec::<BatchRunSummary>::new();
     let mut add = |sample: BatchSample| {
-        aggregate.add(&sample.series, metrics.len());
+        aggregate.add(&sample.rows, metrics.len());
+        // Every run reports the same metrics, so later maps copy the previous one
+        // and overwrite its values instead of inserting key by key.
+        let finals = &sample.rows.finals;
+        let final_metrics = match runs.last() {
+            Some(previous) => {
+                let mut metrics = previous.final_metrics.clone();
+                metrics.values_mut().zip(finals).for_each(|(slot, value)| *slot = *value);
+                metrics
+            }
+            None => {
+                compiled.tracked_metrics().iter().cloned().zip(finals.iter().copied()).collect()
+            }
+        };
         runs.push(BatchRunSummary {
             run_index: runs.len() as u64,
             seed: sample.seed,
             completed: sample.completed,
             steps_executed: sample.steps_executed,
-            final_metrics: sample.final_metrics,
+            final_metrics,
             manifest: None,
         });
-        sample.series
+        sample.rows
     };
 
     // Sums depend on addition order, so samples are always folded by run index.

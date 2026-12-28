@@ -249,15 +249,14 @@ impl RunCollector for FullReportCollector<'_> {
 /// Private compact batch result produced by the shared engine loop.
 ///
 /// Unlike [`RunReport`], this deliberately has no snapshots, transfers, or
-/// terminal node map. Batch aggregation needs only final metadata plus the
-/// explicitly requested metric observations.
+/// identifiers. Batch aggregation needs only final metadata plus the metric
+/// observations, and parallel workers must not contend for shared metric keys.
 #[derive(Debug)]
 pub(crate) struct BatchSample {
     pub(crate) seed: u64,
     pub(crate) completed: bool,
     pub(crate) steps_executed: u64,
-    pub(crate) final_metrics: BTreeMap<MetricKey, f64>,
-    pub(crate) series: SampledRows,
+    pub(crate) rows: SampledRows,
 }
 
 /// Metric observations of one run: one row of values per captured step, with
@@ -266,6 +265,8 @@ pub(crate) struct BatchSample {
 pub(crate) struct SampledRows {
     pub(crate) steps: Vec<u64>,
     pub(crate) values: Vec<f64>,
+    /// Final value of every tracked metric, in metric-key order.
+    pub(crate) finals: Vec<f64>,
 }
 
 /// Batch-only metric selection resolved from the immutable compiled plan before
@@ -299,7 +300,7 @@ impl ResolvedMetrics {
 struct BatchSampleCollector<'a> {
     aggregation: &'a AggregationConfig,
     metrics: &'a ResolvedMetrics,
-    series: SampledRows,
+    rows: SampledRows,
     seed: u64,
 }
 
@@ -315,13 +316,13 @@ impl RunCollector for BatchSampleCollector<'_> {
     ) {
         if self.metrics.0.is_empty()
             || !should_capture(self.aggregation.schedule(), state.step, force)
-            || self.series.steps.last() == Some(&state.step)
+            || self.rows.steps.last() == Some(&state.step)
         {
             return;
         }
 
-        self.series.steps.push(state.step);
-        self.series.values.extend(self.metrics.0.iter().map(|(_, source)| match *source {
+        self.rows.steps.push(state.step);
+        self.rows.values.extend(self.metrics.0.iter().map(|(_, source)| match *source {
             ResolvedMetricSource::Tracked(node) => canonicalize_float(state.node_value(node)),
             ResolvedMetricSource::Node(node) => state.node_value(node),
         }));
@@ -336,18 +337,13 @@ impl RunCollector for BatchSampleCollector<'_> {
     }
 
     fn finish(
-        self,
+        mut self,
         compiled: &CompiledScenario,
         state: &EngineState,
         completed: bool,
     ) -> BatchSample {
-        BatchSample {
-            seed: self.seed,
-            completed,
-            steps_executed: state.step,
-            final_metrics: metric_map(compiled, state),
-            series: self.series,
-        }
+        self.rows.finals.extend(tracked_metric_values(compiled, state).map(|(_, value)| value));
+        BatchSample { seed: self.seed, completed, steps_executed: state.step, rows: self.rows }
     }
 
     fn wants_transfer_records(&self) -> bool {
@@ -724,12 +720,13 @@ pub(crate) fn run_batch_sample(
 ) -> Result<BatchSample, RunError> {
     buffer.steps.clear();
     buffer.values.clear();
+    buffer.finals.clear();
     run_collected(
         compiled,
         config,
         "run-0",
         false,
-        BatchSampleCollector { aggregation, metrics, series: buffer, seed: config.seed },
+        BatchSampleCollector { aggregation, metrics, rows: buffer, seed: config.seed },
         None,
     )
 }
