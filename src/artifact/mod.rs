@@ -5,20 +5,21 @@
 //! plus `manifest.json`. Side effect: only the fixed artifact basenames are
 //! removed; unrelated caller files in the directory are left alone.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::assertions::AssertionReport;
 use crate::error::ArtifactError;
-use crate::events::{sort_events_by_order, RunEvent};
+use crate::events::{events_in_order, RunEvent};
 use crate::stats::prediction_indicators_by_metric_with_confidence;
 use crate::types::{
-    ArtifactKind, ArtifactRef, BatchReport, ConfidenceLevel, HistoryIndexEntry, HistoryIndexReport,
-    ManifestRef, MetricKey, PredictionSummaryReport, ReplayIndexReport, ReplayRunIndex, RunReport,
+    ArtifactKind, ArtifactRef, BatchReport, ConfidenceLevel, DiagnosticSeverity, ManifestRef,
+    MetricKey, PredictionSummaryReport, ReplayRunIndex, RunReport, ScenarioId, SeriesTable,
     VariableSnapshot,
 };
 
@@ -120,21 +121,22 @@ pub fn write_run_artifacts_with_assertions(
     let output_dir = output_dir.as_ref();
     ensure_output_dir(output_dir)?;
 
-    let ordered_events_storage = if events_are_sorted_by_order(events) {
-        None
+    let ordered_events = if events_are_sorted_by_order(events) {
+        events.iter().collect()
     } else {
-        let mut copy = events.to_vec();
-        sort_events_by_order(&mut copy);
-        Some(copy)
+        events_in_order(events)
     };
-    let ordered_events = ordered_events_storage.as_deref().unwrap_or(events);
 
-    write_events_jsonl(&output_dir.join(EVENTS_FILE), ordered_events)?;
+    write_events_jsonl(&output_dir.join(EVENTS_FILE), &ordered_events)?;
     write_variable_csv(&output_dir.join(VARIABLES_FILE), &run_report.variable_snapshots)?;
-    let history = history_index_report(run_report, ordered_events);
-    write_history_json(&output_dir.join(HISTORY_FILE), &history)?;
-    let replay = replay_index_report(run_report, &history);
-    write_replay_json(&output_dir.join(REPLAY_FILE), &replay)?;
+    let history = HistoryIndex {
+        scenario_id: &run_report.scenario_id,
+        source: EVENTS_FILE,
+        entries: HistoryEntries(&ordered_events),
+    };
+    write_pretty_json(&output_dir.join(HISTORY_FILE), HISTORY_FILE, &history)?;
+    let replay = replay_index(run_report, &ordered_events);
+    write_pretty_json(&output_dir.join(REPLAY_FILE), REPLAY_FILE, &replay)?;
     write_series_csv(&output_dir.join(SERIES_FILE), &run_report.series)?;
 
     let mut manifest = ManifestRef::new(run_report.scenario_id.clone())
@@ -287,14 +289,6 @@ fn write_assertions_json(
     write_pretty_json(path, ASSERTIONS_FILE, assertion_report)
 }
 
-fn write_history_json(path: &Path, history: &HistoryIndexReport) -> Result<(), ArtifactError> {
-    write_pretty_json(path, HISTORY_FILE, history)
-}
-
-fn write_replay_json(path: &Path, replay: &ReplayIndexReport) -> Result<(), ArtifactError> {
-    write_pretty_json(path, REPLAY_FILE, replay)
-}
-
 fn write_pretty_json<T: Serialize>(
     path: &Path,
     context: &str,
@@ -309,12 +303,12 @@ fn write_pretty_json<T: Serialize>(
     writer.flush().map_err(|source| ArtifactError::io(path_to_string(path), source))
 }
 
-fn write_events_jsonl(path: &Path, events: &[RunEvent]) -> Result<(), ArtifactError> {
+fn write_events_jsonl(path: &Path, events: &[&RunEvent]) -> Result<(), ArtifactError> {
     let file =
         File::create(path).map_err(|source| ArtifactError::io(path_to_string(path), source))?;
     let mut writer = BufWriter::new(file);
     for event in events {
-        serde_json::to_writer(&mut writer, &event)
+        serde_json::to_writer(&mut writer, event)
             .map_err(|source| ArtifactError::serialization(EVENTS_FILE, source))?;
         writer
             .write_all(b"\n")
@@ -324,210 +318,138 @@ fn write_events_jsonl(path: &Path, events: &[RunEvent]) -> Result<(), ArtifactEr
     writer.flush().map_err(|source| ArtifactError::io(path_to_string(path), source))
 }
 
-fn write_series_csv(
-    path: &Path,
-    series: &BTreeMap<MetricKey, crate::types::SeriesTable>,
-) -> Result<(), ArtifactError> {
-    let file =
-        File::create(path).map_err(|source| ArtifactError::io(path_to_string(path), source))?;
-    let mut writer = BufWriter::new(file);
-    write_csv_row(&mut writer, path, &["metric", "step", "value"])?;
+/// Writes CSV files through one reused row buffer.
+struct CsvWriter<'a> {
+    path: &'a Path,
+    file: BufWriter<File>,
+    row: Vec<u8>,
+}
 
-    for (metric, table) in series {
-        if series_points_are_sorted(&table.points) {
-            for point in &table.points {
-                let step = point.step.to_string();
-                let value = format_f64(point.value);
-                write_csv_row(
-                    &mut writer,
-                    path,
-                    &[metric.as_str(), step.as_str(), value.as_str()],
-                )?;
-            }
-            continue;
-        }
-
-        let mut order = (0..table.points.len()).collect::<Vec<_>>();
-        order.sort_by(|left, right| {
-            let left_point = &table.points[*left];
-            let right_point = &table.points[*right];
-            left_point
-                .step
-                .cmp(&right_point.step)
-                .then_with(|| left_point.value.total_cmp(&right_point.value))
-        });
-
-        for index in order {
-            let point = &table.points[index];
-            let step = point.step.to_string();
-            let value = format_f64(point.value);
-            write_csv_row(&mut writer, path, &[metric.as_str(), step.as_str(), value.as_str()])?;
-        }
+impl<'a> CsvWriter<'a> {
+    fn create(path: &'a Path, header: &str) -> Result<Self, ArtifactError> {
+        let file =
+            File::create(path).map_err(|source| ArtifactError::io(path_to_string(path), source))?;
+        let mut writer = Self { path, file: BufWriter::new(file), row: Vec::new() };
+        writer.field(header).end_row()?;
+        Ok(writer)
     }
 
-    writer.flush().map_err(|source| ArtifactError::io(path_to_string(path), source))
+    /// Appends a field that needs no quoting.
+    fn field(&mut self, value: &str) -> &mut Self {
+        self.row.extend_from_slice(value.as_bytes());
+        self.row.push(b',');
+        self
+    }
+
+    fn integer(&mut self, value: u64) -> &mut Self {
+        self.field(itoa::Buffer::new().format(value))
+    }
+
+    fn number(&mut self, value: f64) -> &mut Self {
+        self.field(format_f64(value, &mut ryu::Buffer::new()))
+    }
+
+    fn end_row(&mut self) -> Result<(), ArtifactError> {
+        self.row.pop();
+        self.row.push(b'\n');
+        let written = self.file.write_all(&self.row);
+        self.row.clear();
+        written.map_err(|source| ArtifactError::io(path_to_string(self.path), source))
+    }
+
+    fn finish(mut self) -> Result<(), ArtifactError> {
+        self.file.flush().map_err(|source| ArtifactError::io(path_to_string(self.path), source))
+    }
+}
+
+fn write_series_csv(
+    path: &Path,
+    series: &BTreeMap<MetricKey, SeriesTable>,
+) -> Result<(), ArtifactError> {
+    let mut csv = CsvWriter::create(path, "metric,step,value")?;
+    for (metric, table) in series {
+        let metric = encode_csv_field(metric.as_str());
+        let mut points = table.points.iter().collect::<Vec<_>>();
+        points.sort_by(|left, right| {
+            left.step.cmp(&right.step).then_with(|| left.value.total_cmp(&right.value))
+        });
+        for point in points {
+            csv.field(&metric).integer(point.step).number(point.value).end_row()?;
+        }
+    }
+    csv.finish()
 }
 
 fn write_variable_csv(path: &Path, snapshots: &[VariableSnapshot]) -> Result<(), ArtifactError> {
-    let file =
-        File::create(path).map_err(|source| ArtifactError::io(path_to_string(path), source))?;
-    let mut writer = BufWriter::new(file);
-    write_csv_row(&mut writer, path, &["variable", "step", "value"])?;
-
-    if variable_snapshots_are_sorted(snapshots) {
-        for snapshot in snapshots {
-            let step = snapshot.step.to_string();
-            for (name, value) in &snapshot.values {
-                let value = format_f64(*value);
-                write_csv_row(&mut writer, path, &[name.as_str(), step.as_str(), value.as_str()])?;
-            }
-        }
-        return writer.flush().map_err(|source| ArtifactError::io(path_to_string(path), source));
-    }
-
-    let mut ordered_indices = (0..snapshots.len()).collect::<Vec<_>>();
-    ordered_indices.sort_by_key(|index| snapshots[*index].step);
-    for index in ordered_indices {
-        let snapshot = &snapshots[index];
+    let mut csv = CsvWriter::create(path, "variable,step,value")?;
+    let mut ordered = snapshots.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|snapshot| snapshot.step);
+    for snapshot in ordered {
         for (name, value) in &snapshot.values {
-            let step = snapshot.step.to_string();
-            let value = format_f64(*value);
-            write_csv_row(&mut writer, path, &[name.as_str(), step.as_str(), value.as_str()])?;
+            csv.field(&encode_csv_field(name)).integer(snapshot.step).number(*value).end_row()?;
         }
     }
-
-    writer.flush().map_err(|source| ArtifactError::io(path_to_string(path), source))
+    csv.finish()
 }
 
 fn write_summary_csv(
     path: &Path,
     prediction_report: &PredictionSummaryReport,
 ) -> Result<(), ArtifactError> {
-    let file =
-        File::create(path).map_err(|source| ArtifactError::io(path_to_string(path), source))?;
-    let mut writer = BufWriter::new(file);
-    write_csv_row(
-        &mut writer,
+    let mut csv = CsvWriter::create(
         path,
-        &[
-            "metric",
-            "n",
-            "mean",
-            "variance",
-            "std_dev",
-            "min",
-            "max",
-            "median",
-            "p90",
-            "p95",
-            "p99",
-            "ci95_lower",
-            "ci95_upper",
-            "ci95_margin",
-            "selected_confidence_level",
-            "ci_selected_lower",
-            "ci_selected_upper",
-            "ci_selected_margin",
-            "reliability_score",
-            "convergence_delta",
-            "convergence_ratio",
-        ],
+        "metric,n,mean,variance,std_dev,min,max,median,p90,p95,p99,\
+         ci95_lower,ci95_upper,ci95_margin,\
+         selected_confidence_level,ci_selected_lower,ci_selected_upper,ci_selected_margin,\
+         reliability_score,convergence_delta,convergence_ratio",
     )?;
-
+    let selected_confidence_level =
+        confidence_level_label(prediction_report.selected_confidence_level);
     for (metric, summary) in &prediction_report.metrics {
-        let n = summary.n.to_string();
-        let mean = format_f64(summary.mean);
-        let variance = format_f64(summary.variance);
-        let std_dev = format_f64(summary.std_dev);
-        let min = format_f64(summary.min);
-        let max = format_f64(summary.max);
-        let median = format_f64(summary.median);
-        let p90 = format_f64(summary.p90);
-        let p95 = format_f64(summary.p95);
-        let p99 = format_f64(summary.p99);
-        let ci95_lower = format_f64(summary.confidence_lower_95);
-        let ci95_upper = format_f64(summary.confidence_upper_95);
-        let ci95_margin = format_f64(summary.confidence_margin_95);
-        let selected_confidence_level =
-            confidence_level_label(prediction_report.selected_confidence_level);
-        let ci_selected_lower = format_f64(summary.confidence_lower_selected);
-        let ci_selected_upper = format_f64(summary.confidence_upper_selected);
-        let ci_selected_margin = format_f64(summary.confidence_margin_selected);
-        let reliability_score = format_f64(summary.reliability_score);
-        let convergence_delta = format_f64(summary.convergence_delta);
-        let convergence_ratio = format_f64(summary.convergence_ratio);
-
-        write_csv_row(
-            &mut writer,
-            path,
-            &[
-                metric.as_str(),
-                n.as_str(),
-                mean.as_str(),
-                variance.as_str(),
-                std_dev.as_str(),
-                min.as_str(),
-                max.as_str(),
-                median.as_str(),
-                p90.as_str(),
-                p95.as_str(),
-                p99.as_str(),
-                ci95_lower.as_str(),
-                ci95_upper.as_str(),
-                ci95_margin.as_str(),
-                selected_confidence_level,
-                ci_selected_lower.as_str(),
-                ci_selected_upper.as_str(),
-                ci_selected_margin.as_str(),
-                reliability_score.as_str(),
-                convergence_delta.as_str(),
-                convergence_ratio.as_str(),
-            ],
-        )?;
+        csv.field(&encode_csv_field(metric.as_str()))
+            .integer(summary.n as u64)
+            .number(summary.mean)
+            .number(summary.variance)
+            .number(summary.std_dev)
+            .number(summary.min)
+            .number(summary.max)
+            .number(summary.median)
+            .number(summary.p90)
+            .number(summary.p95)
+            .number(summary.p99)
+            .number(summary.confidence_lower_95)
+            .number(summary.confidence_upper_95)
+            .number(summary.confidence_margin_95)
+            .field(selected_confidence_level)
+            .number(summary.confidence_lower_selected)
+            .number(summary.confidence_upper_selected)
+            .number(summary.confidence_margin_selected)
+            .number(summary.reliability_score)
+            .number(summary.convergence_delta)
+            .number(summary.convergence_ratio)
+            .end_row()?;
     }
-
-    writer.flush().map_err(|source| ArtifactError::io(path_to_string(path), source))
+    csv.finish()
 }
 
-fn write_csv_row(
-    writer: &mut impl Write,
-    path: &Path,
-    fields: &[&str],
-) -> Result<(), ArtifactError> {
-    for (index, field) in fields.iter().enumerate() {
-        if index > 0 {
-            writer
-                .write_all(b",")
-                .map_err(|source| ArtifactError::io(path_to_string(path), source))?;
-        }
-
-        let encoded = encode_csv_field(field);
-        writer
-            .write_all(encoded.as_bytes())
-            .map_err(|source| ArtifactError::io(path_to_string(path), source))?;
-    }
-
-    writer.write_all(b"\n").map_err(|source| ArtifactError::io(path_to_string(path), source))
-}
-
-fn encode_csv_field(value: &str) -> String {
+/// Quotes a CSV field when it holds a separator, quote or line break.
+fn encode_csv_field(value: &str) -> Cow<'_, str> {
     if value.bytes().any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r')) {
-        let escaped = value.replace('"', "\"\"");
-        format!("\"{escaped}\"")
+        Cow::Owned(format!("\"{}\"", value.replace('"', "\"\"")))
     } else {
-        value.to_string()
+        Cow::Borrowed(value)
     }
 }
 
 /// Formats a finite `f64` for CSV; non-finite values become an empty field.
 ///
 /// Ryu would emit bare `NaN`/`inf` tokens that break naive `parse::<f64>()`.
-fn format_f64(value: f64) -> String {
-    if !value.is_finite() {
-        return String::new();
+fn format_f64(value: f64, buffer: &mut ryu::Buffer) -> &str {
+    if value.is_finite() {
+        buffer.format_finite(value)
+    } else {
+        ""
     }
-    let mut buffer = ryu::Buffer::new();
-    buffer.format(value).to_owned()
 }
 
 fn confidence_level_label(confidence_level: ConfidenceLevel) -> &'static str {
@@ -605,75 +527,83 @@ fn events_are_sorted_by_order(events: &[RunEvent]) -> bool {
     events.windows(2).all(|window| window[0].order() <= window[1].order())
 }
 
-fn series_points_are_sorted(points: &[crate::types::SeriesPoint]) -> bool {
-    points.windows(2).all(|window| {
-        window[0]
-            .step
-            .cmp(&window[1].step)
-            .then_with(|| window[0].value.total_cmp(&window[1].value))
-            .is_le()
-    })
+/// Writes the JSON of [`crate::types::HistoryIndexReport`] straight from the events.
+#[derive(Serialize)]
+struct HistoryIndex<'a> {
+    scenario_id: &'a ScenarioId,
+    source: &'static str,
+    entries: HistoryEntries<'a>,
 }
 
-fn variable_snapshots_are_sorted(snapshots: &[VariableSnapshot]) -> bool {
-    snapshots.windows(2).all(|window| window[0].step <= window[1].step)
-}
+struct HistoryEntries<'a>(&'a [&'a RunEvent]);
 
-fn history_index_report(run_report: &RunReport, ordered_events: &[RunEvent]) -> HistoryIndexReport {
-    let entries = ordered_events
-        .iter()
-        .enumerate()
-        .map(|(event_index, event)| {
+impl Serialize for HistoryEntries<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        /// Mirrors [`crate::types::HistoryIndexEntry`].
+        #[derive(Serialize)]
+        struct Entry<'a> {
+            event_index: u64,
+            run_id: &'a str,
+            step: u64,
+            phase: &'static str,
+            ordinal: u64,
+            event: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            severity: Option<DiagnosticSeverity>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            code: Option<&'a str>,
+        }
+
+        serializer.collect_seq(self.0.iter().enumerate().map(|(event_index, event)| {
             let order = event.order();
-            let (severity, code) = event
-                .diagnostic_marker()
-                .map(|(severity, code)| (Some(severity), code.map(str::to_owned)))
-                .unwrap_or((None, None));
-
-            HistoryIndexEntry {
+            let marker = event.diagnostic_marker();
+            Entry {
                 event_index: event_index as u64,
-                run_id: order.run_id.clone(),
+                run_id: &order.run_id,
                 step: order.step,
-                phase: order.phase.as_str().to_string(),
+                phase: order.phase.as_str(),
                 ordinal: order.ordinal,
-                event: event.event_name().to_string(),
-                severity,
-                code,
+                event: event.event_name(),
+                severity: marker.map(|(severity, _)| severity),
+                code: marker.and_then(|(_, code)| code),
             }
-        })
-        .collect::<Vec<_>>();
-
-    HistoryIndexReport {
-        scenario_id: run_report.scenario_id.clone(),
-        source: EVENTS_FILE.to_string(),
-        entries,
+        }))
     }
 }
 
-fn replay_index_report(run_report: &RunReport, history: &HistoryIndexReport) -> ReplayIndexReport {
-    let mut report = ReplayIndexReport::new(
-        run_report.scenario_id.clone(),
-        EVENTS_FILE,
-        history.entries.len() as u64,
-    );
+/// Writes the JSON of [`crate::types::ReplayIndexReport`] without copying run IDs.
+#[derive(Serialize)]
+struct ReplayIndex<'a> {
+    scenario_id: &'a ScenarioId,
+    source: &'static str,
+    event_count: u64,
+    runs: BTreeMap<&'a str, ReplayRunIndex>,
+}
 
-    for entry in &history.entries {
-        report
-            .runs
-            .entry(entry.run_id.clone())
+fn replay_index<'a>(run_report: &'a RunReport, ordered_events: &[&'a RunEvent]) -> ReplayIndex<'a> {
+    let mut runs = BTreeMap::new();
+    for (event_index, event) in ordered_events.iter().enumerate() {
+        let event_index = event_index as u64;
+        let order = event.order();
+        runs.entry(order.run_id.as_str())
             .and_modify(|existing: &mut ReplayRunIndex| {
-                existing.last_event_index = entry.event_index;
-                existing.last_step = entry.step;
+                existing.last_event_index = event_index;
+                existing.last_step = order.step;
             })
             .or_insert(ReplayRunIndex {
-                first_event_index: entry.event_index,
-                last_event_index: entry.event_index,
-                first_step: entry.step,
-                last_step: entry.step,
+                first_event_index: event_index,
+                last_event_index: event_index,
+                first_step: order.step,
+                last_step: order.step,
             });
     }
 
-    report
+    ReplayIndex {
+        scenario_id: &run_report.scenario_id,
+        source: EVENTS_FILE,
+        event_count: ordered_events.len() as u64,
+        runs,
+    }
 }
 
 fn prediction_summary_report(
@@ -685,12 +615,24 @@ fn prediction_summary_report(
         left.run_index.cmp(&right.run_index).then_with(|| left.seed.cmp(&right.seed))
     });
 
-    let mut values_by_metric: BTreeMap<MetricKey, Vec<f64>> = BTreeMap::new();
+    // Runs of one batch list the same metrics in the same order, so each run walks
+    // the sorted columns in step instead of searching them per value.
+    let mut columns = Vec::<(&MetricKey, Vec<f64>)>::new();
     for run in ordered_runs {
+        let mut at = 0;
         for (metric, value) in &run.final_metrics {
-            values_by_metric.entry(metric.clone()).or_default().push(*value);
+            while columns.get(at).is_some_and(|(column, _)| *column < metric) {
+                at += 1;
+            }
+            if columns.get(at).is_none_or(|(column, _)| *column != metric) {
+                columns.insert(at, (metric, Vec::with_capacity(batch_report.runs.len())));
+            }
+            columns[at].1.push(*value);
+            at += 1;
         }
     }
+    let values_by_metric =
+        columns.into_iter().map(|(metric, values)| (metric.clone(), values)).collect();
 
     PredictionSummaryReport::new_with_confidence_level(
         batch_report.scenario_id.clone(),
@@ -881,10 +823,10 @@ mod tests {
 
     #[test]
     fn write_series_csv_emits_empty_field_for_non_finite_values() {
-        assert_eq!(format_f64(f64::NAN), "");
-        assert_eq!(format_f64(f64::INFINITY), "");
-        assert_eq!(format_f64(f64::NEG_INFINITY), "");
-        assert_eq!(format_f64(2.0), "2.0");
+        assert_eq!(format_f64(f64::NAN, &mut ryu::Buffer::new()), "");
+        assert_eq!(format_f64(f64::INFINITY, &mut ryu::Buffer::new()), "");
+        assert_eq!(format_f64(f64::NEG_INFINITY, &mut ryu::Buffer::new()), "");
+        assert_eq!(format_f64(2.0, &mut ryu::Buffer::new()), "2.0");
 
         let tempdir = tempdir().expect("tempdir");
         let mut run_report = RunReport::new(ScenarioId::fixture("scenario-nonfinite"), 1);
@@ -1330,7 +1272,7 @@ mod tests {
         assert_eq!(encode_csv_field("a\"b"), "\"a\"\"b\"");
         assert_eq!(encode_csv_field("a\nb"), "\"a\nb\"");
 
-        assert_eq!(format_f64(1.25), "1.25");
+        assert_eq!(format_f64(1.25, &mut ryu::Buffer::new()), "1.25");
 
         let run_report = RunReport::new(ScenarioId::fixture("scenario-seed"), 77);
         assert_eq!(run_seed_strategy(&run_report), "single(seed=77)");

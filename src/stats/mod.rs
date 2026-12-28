@@ -108,7 +108,8 @@ pub fn summarize(values: &[f64]) -> Option<StatsSummary> {
     let summary = summarize_streaming(values.iter().copied())?;
 
     let mut sorted_values = values.to_vec();
-    sorted_values.sort_by(f64::total_cmp);
+    sorted_values.sort_unstable_by(f64::total_cmp);
+    let percentile = |p| interpolated_percentile(&sorted_values, p);
 
     Some(StatsSummary {
         n: summary.n,
@@ -117,10 +118,10 @@ pub fn summarize(values: &[f64]) -> Option<StatsSummary> {
         std_dev: summary.std_dev,
         min: summary.min,
         max: summary.max,
-        p50: percentile_sorted(&sorted_values, 50.0)?,
-        p90: percentile_sorted(&sorted_values, 90.0)?,
-        p95: percentile_sorted(&sorted_values, 95.0)?,
-        p99: percentile_sorted(&sorted_values, 99.0)?,
+        p50: percentile(50.0),
+        p90: percentile(90.0),
+        p95: percentile(95.0),
+        p99: percentile(99.0),
     })
 }
 
@@ -138,22 +139,23 @@ pub fn percentile_sorted(sorted_values: &[f64], percentile: f64) -> Option<f64> 
         return None;
     }
 
-    if sorted_values.len() == 1 {
-        return Some(sorted_values[0]);
-    }
+    Some(interpolated_percentile(sorted_values, percentile))
+}
 
+/// [`percentile_sorted`] for values already known to be finite, sorted and non-empty.
+fn interpolated_percentile(sorted_values: &[f64], percentile: f64) -> f64 {
     let rank = (percentile / 100.0) * (sorted_values.len() - 1) as f64;
     let lower_index = rank.floor() as usize;
     let upper_index = rank.ceil() as usize;
 
     if lower_index == upper_index {
-        return Some(sorted_values[lower_index]);
+        return sorted_values[lower_index];
     }
 
     let fraction = rank - lower_index as f64;
     let lower = sorted_values[lower_index];
     let upper = sorted_values[upper_index];
-    Some(lower + (upper - lower) * fraction)
+    lower + (upper - lower) * fraction
 }
 
 /// Computes summaries for each metric, dropping invalid metric samples.
@@ -171,16 +173,26 @@ pub fn mean_confidence_interval(
     values: &[f64],
     confidence_level: ConfidenceLevel,
 ) -> Option<(f64, f64)> {
-    let summary = summarize(values)?;
-    if summary.n == 1 {
-        return Some((summary.mean, summary.mean));
+    let summary = summarize_streaming(values.iter().copied())?;
+    Some(confidence_interval(summary.n, summary.mean, summary.variance, confidence_level))
+}
+
+/// Confidence interval around the mean of `n` samples with this population variance.
+fn confidence_interval(
+    n: usize,
+    mean: f64,
+    variance: f64,
+    confidence_level: ConfidenceLevel,
+) -> (f64, f64) {
+    if n == 1 {
+        return (mean, mean);
     }
 
-    let n = summary.n as f64;
-    let sample_variance = summary.variance * n / (n - 1.0);
+    let n = n as f64;
+    let sample_variance = variance * n / (n - 1.0);
     let standard_error = sample_variance.sqrt() / n.sqrt();
     let margin = confidence_level.z_score() * standard_error;
-    Some((summary.mean - margin, summary.mean + margin))
+    (mean - margin, mean + margin)
 }
 
 /// Computes a 95% confidence interval around the sample mean.
@@ -194,13 +206,13 @@ pub fn prediction_indicators_with_confidence(
     confidence_level: ConfidenceLevel,
 ) -> Option<PredictionMetricIndicators> {
     let summary = summarize(values)?;
-    let (confidence_lower_95, confidence_upper_95) = mean_confidence_interval_95(values)?;
+    let interval = |level| confidence_interval(summary.n, summary.mean, summary.variance, level);
+    let (confidence_lower_95, confidence_upper_95) = interval(ConfidenceLevel::P95);
     let confidence_margin_95 = (confidence_upper_95 - confidence_lower_95) / 2.0;
-    let (confidence_lower_selected, confidence_upper_selected) =
-        mean_confidence_interval(values, confidence_level)?;
+    let (confidence_lower_selected, confidence_upper_selected) = interval(confidence_level);
     let confidence_margin_selected = (confidence_upper_selected - confidence_lower_selected) / 2.0;
 
-    let convergence_delta = leading_trailing_delta(values)?;
+    let convergence_delta = leading_trailing_delta(values);
     let baseline = summary.mean.abs() + 1.0;
     let relative_margin = confidence_margin_selected / baseline;
     let relative_dispersion = summary.std_dev / baseline;
@@ -255,22 +267,19 @@ pub fn prediction_indicators_by_metric(
     prediction_indicators_by_metric_with_confidence(values_by_metric, ConfidenceLevel::P95)
 }
 
-fn leading_trailing_delta(values: &[f64]) -> Option<f64> {
-    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
-        return None;
-    }
-
+/// Distance between the means of the first and second half of non-empty values.
+fn leading_trailing_delta(values: &[f64]) -> f64 {
     if values.len() == 1 {
-        return Some(0.0);
+        return 0.0;
     }
 
-    let window = (values.len() / 2).max(1);
+    let window = values.len() / 2;
     let leading = &values[..window];
     let trailing = &values[values.len() - window..];
 
     let leading_mean = leading.iter().sum::<f64>() / leading.len() as f64;
     let trailing_mean = trailing.iter().sum::<f64>() / trailing.len() as f64;
-    Some((trailing_mean - leading_mean).abs())
+    (trailing_mean - leading_mean).abs()
 }
 
 #[cfg(test)]

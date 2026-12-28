@@ -280,22 +280,34 @@ impl RunEvent {
 
 /// Sorts events by deterministic run/step/phase/ordinal order.
 pub fn sort_events_by_order(events: &mut [RunEvent]) {
-    events.sort_by(|left, right| compare_event_order(left.order(), right.order()));
+    events.sort_by(|left, right| OrderKey::new(left).compare(&OrderKey::new(right)));
 }
 
-fn compare_event_order(left: &RunEventOrder, right: &RunEventOrder) -> Ordering {
-    compare_run_id(&left.run_id, &right.run_id)
-        .then_with(|| left.step.cmp(&right.step))
-        .then_with(|| left.phase.cmp(&right.phase))
-        .then_with(|| left.ordinal.cmp(&right.ordinal))
+/// Borrows events in deterministic run/step/phase/ordinal order.
+pub(crate) fn events_in_order(events: &[RunEvent]) -> Vec<&RunEvent> {
+    let mut keyed = events.iter().map(|event| (OrderKey::new(event), event)).collect::<Vec<_>>();
+    keyed.sort_by(|(left, _), (right, _)| left.compare(right));
+    keyed.into_iter().map(|(_, event)| event).collect()
 }
 
-fn compare_run_id(left: &str, right: &str) -> Ordering {
-    match (parse_run_index(left), parse_run_index(right)) {
-        (Some(left_index), Some(right_index)) => {
-            left_index.cmp(&right_index).then_with(|| left.cmp(right))
-        }
-        _ => left.cmp(right),
+/// Event order with its run index parsed: `run-2` sorts before `run-10`.
+struct OrderKey<'a> {
+    run_index: Option<u64>,
+    order: &'a RunEventOrder,
+}
+
+impl<'a> OrderKey<'a> {
+    fn new(event: &'a RunEvent) -> Self {
+        let order = event.order();
+        Self { run_index: parse_run_index(&order.run_id), order }
+    }
+
+    fn compare(&self, other: &Self) -> Ordering {
+        let by_index = match (self.run_index, other.run_index) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            _ => Ordering::Equal,
+        };
+        by_index.then_with(|| self.order.cmp(other.order))
     }
 }
 
