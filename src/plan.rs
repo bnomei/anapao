@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 use crate::{
     engine::canonicalize_float,
-    expr::CompiledExpr,
+    expr::Program,
     types::{
         ActionMode, ConnectionSpec, EdgeId, EndConditionSpec, MetricKey, NodeBehavior, NodeId,
         NodeModeConfig, ScenarioId, ScenarioSpec, StateConnectionRole, StateTarget, TransferSpec,
@@ -37,19 +37,19 @@ struct ExecutionPlan {
 }
 
 /// What graph checking learned about a scenario, in the node and edge order of its
-/// source document. `V` is what the formulas' variables were turned into.
-pub(crate) struct CheckedGraph<V> {
+/// source document. `F` is the form its formulas were compiled to.
+pub(crate) struct CheckedGraph<F> {
     pub(crate) behaviors: Vec<NodeBehavior>,
     pub(crate) connections: Vec<ConnectionSpec>,
     pub(crate) edges: Vec<CompiledEdge>,
-    pub(crate) expressions: CompiledExpressions<V>,
+    pub(crate) expressions: CompiledExpressions<F>,
 }
 
-/// Expression ASTs by edge index. Edges past the last formula have no slot.
+/// Formulas by edge index. Edges past the last formula have no slot.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CompiledExpressions<V = FormulaInput> {
-    transfer_by_edge: Vec<Option<CompiledExpr<V>>>,
-    state_by_edge: Vec<Option<CompiledExpr<V>>>,
+pub(crate) struct CompiledExpressions<F = Program<FormulaInput>> {
+    transfer_by_edge: Vec<Option<F>>,
+    state_by_edge: Vec<Option<F>>,
 }
 
 /// Resolves formula variable names against one scenario's variable sources.
@@ -72,12 +72,10 @@ pub(crate) enum FormulaInput {
     Nodes,
     Total,
     PositiveTotal,
-    /// Scenario variable by position in the ordered source map; `None` marks a
-    /// name nothing defines, which fails once it is read.
-    Variable {
-        slot: Option<usize>,
-        name: String,
-    },
+    /// Scenario variable by position in the ordered source map.
+    Variable(usize),
+    /// Name nothing defines, which fails once it is read.
+    Undefined(Box<str>),
 }
 
 /// End condition whose metric and node references are resolved to positions.
@@ -252,7 +250,7 @@ impl CompiledScenario {
     /// Lays out a scenario whose graph passed every check.
     pub(crate) fn from_checked(
         source_spec: ScenarioSpec,
-        graph: CheckedGraph<FormulaInput>,
+        graph: CheckedGraph<Program<FormulaInput>>,
     ) -> Self {
         let node_ids = source_spec.nodes.keys().cloned().collect::<Box<[_]>>();
         let edge_ids = source_spec.edges.keys().cloned().collect::<Box<[_]>>();
@@ -467,41 +465,41 @@ impl<'a> FormulaNames<'a> {
             "nodes" => FormulaInput::Nodes,
             "total" => FormulaInput::Total,
             "is_positive_total" => FormulaInput::PositiveTotal,
-            _ => FormulaInput::Variable {
-                slot: self.sources.binary_search(&name).ok(),
-                name: name.to_string(),
+            _ => match self.sources.binary_search(&name) {
+                Ok(slot) => FormulaInput::Variable(slot),
+                Err(_) => FormulaInput::Undefined(name.into()),
             },
         }
     }
 }
 
-impl<V> CompiledExpressions<V> {
+impl<F> CompiledExpressions<F> {
     pub(crate) fn new() -> Self {
         Self { transfer_by_edge: Vec::new(), state_by_edge: Vec::new() }
     }
 
     /// Adds a transfer formula; edges must arrive in index order.
-    pub(crate) fn push_transfer(&mut self, edge: EdgeIndex, formula: CompiledExpr<V>) {
+    pub(crate) fn push_transfer(&mut self, edge: EdgeIndex, formula: F) {
         self.transfer_by_edge.resize_with(edge.value(), || None);
         self.transfer_by_edge.push(Some(formula));
     }
 
     /// Adds a state formula; edges must arrive in index order.
-    pub(crate) fn push_state(&mut self, edge: EdgeIndex, formula: CompiledExpr<V>) {
+    pub(crate) fn push_state(&mut self, edge: EdgeIndex, formula: F) {
         self.state_by_edge.resize_with(edge.value(), || None);
         self.state_by_edge.push(Some(formula));
     }
 
     /// Splits into transfer and state formulas, each by edge index.
-    pub(crate) fn into_parts(self) -> [Vec<Option<CompiledExpr<V>>>; 2] {
+    pub(crate) fn into_parts(self) -> [Vec<Option<F>>; 2] {
         [self.transfer_by_edge, self.state_by_edge]
     }
 
-    pub(crate) fn transfer(&self, edge: EdgeIndex) -> Option<&CompiledExpr<V>> {
+    pub(crate) fn transfer(&self, edge: EdgeIndex) -> Option<&F> {
         self.transfer_by_edge.get(edge.value()).and_then(Option::as_ref)
     }
 
-    pub(crate) fn state(&self, edge: EdgeIndex) -> Option<&CompiledExpr<V>> {
+    pub(crate) fn state(&self, edge: EdgeIndex) -> Option<&F> {
         self.state_by_edge.get(edge.value()).and_then(Option::as_ref)
     }
 }
@@ -512,7 +510,7 @@ impl RoutingPlan {
         node_ids: &[NodeId],
         edge_ids: &[EdgeId],
         timeline_nodes: &[TimelineNode],
-        graph: &CheckedGraph<FormulaInput>,
+        graph: &CheckedGraph<Program<FormulaInput>>,
     ) -> Self {
         let nodes = &graph.behaviors;
         let timeline = |node: NodeIndex| {

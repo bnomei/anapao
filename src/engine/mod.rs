@@ -15,7 +15,7 @@ use crate::events::{
     EventSink, EventSinkError, MetricSnapshotEvent, RunEvent, StepEndEvent, StepStartEvent,
     TransferEvent,
 };
-use crate::expr::{CompiledExpr, ExprError};
+use crate::expr::{ExprError, Program};
 use crate::plan::{
     CompiledEdge, CompiledTransfer, ControlGroup, Controller, EdgeIndex, EndCondition, FireRule,
     FormulaInput, NodeIndex, ResourceEdge, RoutingPlan, TimelineNodeKind, TransferControl,
@@ -1336,6 +1336,7 @@ fn apply_state_connections(
         let delta = evaluate_formula(
             compiled.expressions().state(*edge),
             &FormulaScope {
+                compiled,
                 state,
                 variables: runtime_variables,
                 origin: source_state,
@@ -1379,6 +1380,7 @@ fn transfer_request(
         CompiledTransfer::Expression => evaluate_formula(
             compiled.expressions().transfer(edge.index),
             &FormulaScope {
+                compiled,
                 state,
                 variables: runtime_variables,
                 origin: from_value,
@@ -1432,6 +1434,7 @@ fn quantize_requested_amount(token_size: f64, requested: f64) -> f64 {
 /// Everything one formula evaluation can read.
 #[derive(Debug, Clone, Copy)]
 struct FormulaScope<'a> {
+    compiled: &'a CompiledScenario,
     state: &'a EngineState,
     variables: &'a [Option<f64>],
     origin: f64,
@@ -1449,10 +1452,14 @@ impl FormulaScope<'_> {
             FormulaInput::Nodes => self.state.node_values.len() as f64,
             FormulaInput::Total => total_node_value(self.state),
             FormulaInput::PositiveTotal => total_node_value(self.state).max(0.0),
-            FormulaInput::Variable { slot, name } => {
-                return slot
-                    .and_then(|slot| self.variables[slot])
-                    .ok_or_else(|| ExprError::UnknownVariable { name: name.clone() });
+            FormulaInput::Variable(slot) => {
+                return self.variables[*slot].ok_or_else(|| {
+                    let name = self.compiled.variables().sources.keys().nth(*slot);
+                    ExprError::UnknownVariable { name: name.cloned().unwrap_or_default() }
+                });
+            }
+            FormulaInput::Undefined(name) => {
+                return Err(ExprError::UnknownVariable { name: name.to_string() });
             }
         };
         Ok(canonicalize_float(value))
@@ -1460,7 +1467,7 @@ impl FormulaScope<'_> {
 }
 
 fn evaluate_formula(
-    formula: Option<&CompiledExpr<FormulaInput>>,
+    formula: Option<&Program<FormulaInput>>,
     scope: &FormulaScope<'_>,
     name: impl Fn() -> String,
 ) -> Result<f64, RunError> {

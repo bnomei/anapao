@@ -11,7 +11,7 @@ use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
 use crate::error::SetupError;
-use crate::expr::{CompiledExpr, ExprRuntime};
+use crate::expr::{ExprError, ExprRuntime, Program};
 use crate::plan::{
     node_position, CheckedGraph, CompiledEdge, CompiledExpressions, CompiledScenario, EdgeIndex,
     FormulaNames, NodeIndex,
@@ -38,7 +38,11 @@ pub(crate) fn compile_scenario(spec: &ScenarioSpec) -> Result<CompiledScenario, 
 
 fn compile_scenario_owned(spec: ScenarioSpec) -> Result<CompiledScenario, SetupError> {
     let names = FormulaNames::new(&spec.variables);
-    let graph = check_graph(&spec, |name| names.transfer(name), |name| names.state(name))?;
+    let graph = check_graph(
+        &spec,
+        |formula| Program::parse(formula, |name| names.transfer(name)),
+        |formula| Program::parse(formula, |name| names.state(name)),
+    )?;
     Ok(CompiledScenario::from_checked(spec, graph))
 }
 
@@ -82,7 +86,7 @@ fn assemble_checked_scenario(scenario: Scenario) -> Result<CompiledScenario, Set
                     .transfer
                     .remove(id)
                     .ok_or_else(|| missing_expression(id, "transfer.expression.formula"))?
-                    .bind(|name| names.transfer(name));
+                    .program(|name| names.transfer(name));
                 expressions.push_transfer(EdgeIndex::new(index), formula);
             }
             ConnectionSpec::State(state)
@@ -92,7 +96,7 @@ fn assemble_checked_scenario(scenario: Scenario) -> Result<CompiledScenario, Set
                     .state
                     .remove(id)
                     .ok_or_else(|| missing_expression(id, "connection.state.formula"))?
-                    .bind(|name| names.state(name));
+                    .program(|name| names.state(name));
                 expressions.push_state(EdgeIndex::new(index), formula);
             }
             ConnectionSpec::Resource(_) | ConnectionSpec::State(_) => {}
@@ -140,7 +144,9 @@ impl TryFrom<Scenario> for CompiledScenario {
 
 /// Converts the serde document into the immutable checked domain.
 pub(crate) fn check_scenario(spec: ScenarioSpec) -> Result<Scenario, SetupError> {
-    let graph = check_graph(&spec, str::to_string, str::to_string)?;
+    let runtime = ExprRuntime::new();
+    let compile = |formula: &str| runtime.compile(formula);
+    let graph = check_graph(&spec, compile, compile)?;
     let nodes = spec
         .nodes
         .iter()
@@ -183,11 +189,11 @@ pub(crate) fn check_scenario(spec: ScenarioSpec) -> Result<Scenario, SetupError>
 
 /// Runs every graph check on a document. Both entry points go through here, so
 /// they report the same first error in the same words.
-fn check_graph<V>(
+fn check_graph<F>(
     spec: &ScenarioSpec,
-    transfer_input: impl Fn(&str) -> V,
-    state_input: impl Fn(&str) -> V,
-) -> Result<CheckedGraph<V>, SetupError> {
+    compile_transfer: impl Fn(&str) -> Result<F, ExprError>,
+    compile_state: impl Fn(&str) -> Result<F, ExprError>,
+) -> Result<CheckedGraph<F>, SetupError> {
     for (key, node) in &spec.nodes {
         if key != &node.id {
             return Err(SetupError::InvalidParameter {
@@ -233,7 +239,7 @@ fn check_graph<V>(
         });
     validate_resource_connection_cycles(spec, &node_ids, resource_edges.clone())?;
     let expressions =
-        validate_connection_invariants(spec, &connections, transfer_input, state_input)?;
+        validate_connection_invariants(spec, &connections, compile_transfer, compile_state)?;
     validate_node_invariants(spec, resource_edges)?;
     validate_variable_sources(spec)?;
     Ok(CheckedGraph { behaviors, connections, edges, expressions })
@@ -697,27 +703,31 @@ fn find_cycle(node_count: usize, arcs: &[(usize, usize)]) -> Option<Vec<usize>> 
     None
 }
 
-fn validate_connection_invariants<V>(
+fn validate_connection_invariants<F>(
     spec: &ScenarioSpec,
     connections: &[ConnectionSpec],
-    transfer_input: impl Fn(&str) -> V,
-    state_input: impl Fn(&str) -> V,
-) -> Result<CompiledExpressions<V>, SetupError> {
+    compile_transfer: impl Fn(&str) -> Result<F, ExprError>,
+    compile_state: impl Fn(&str) -> Result<F, ExprError>,
+) -> Result<CompiledExpressions<F>, SetupError> {
     let mut expressions = CompiledExpressions::new();
     for (index, ((edge_id, edge), connection)) in spec.edges.iter().zip(connections).enumerate() {
         let index = EdgeIndex::new(index);
         match connection {
             ConnectionSpec::Resource(_) => {
                 if let Some(formula) =
-                    validate_resource_connection_invariants(edge_id, edge, &transfer_input)?
+                    validate_resource_connection_invariants(edge_id, edge, &compile_transfer)?
                 {
                     expressions.push_transfer(index, formula);
                 }
             }
             ConnectionSpec::State(state) => {
-                if let Some(formula) =
-                    validate_state_connection_invariants(spec, edge_id, edge, state, &state_input)?
-                {
+                if let Some(formula) = validate_state_connection_invariants(
+                    spec,
+                    edge_id,
+                    edge,
+                    state,
+                    &compile_state,
+                )? {
                     expressions.push_state(index, formula);
                 }
             }
@@ -727,11 +737,11 @@ fn validate_connection_invariants<V>(
     Ok(expressions)
 }
 
-fn validate_resource_connection_invariants<V>(
+fn validate_resource_connection_invariants<F>(
     edge_id: &EdgeId,
     edge: &EdgeSpec,
-    input: impl Fn(&str) -> V,
-) -> Result<Option<CompiledExpr<V>>, SetupError> {
+    compile: impl Fn(&str) -> Result<F, ExprError>,
+) -> Result<Option<F>, SetupError> {
     match &edge.transfer {
         TransferSpec::Fixed { amount } => {
             if !amount.is_finite() || *amount <= 0.0 || !is_whole_number(*amount) {
@@ -752,7 +762,7 @@ fn validate_resource_connection_invariants<V>(
         }
         TransferSpec::Expression { formula } => {
             let name = || format!("edges.{edge_id}.transfer.expression.formula");
-            return validate_formula(name, formula, input).map(Some);
+            return compile(formula).map(Some).map_err(|error| invalid_formula(name(), error));
         }
         TransferSpec::MetricScaled { .. } | TransferSpec::Remaining => {}
     }
@@ -763,13 +773,13 @@ fn validate_resource_connection_invariants<V>(
 /// Checks state-connection shape. Rejects Modifier → Delay/Queue: modifiers write
 /// node values without timeline `record_arrival`/`record_release`, which desyncs
 /// scheduled tokens from physical inventory.
-fn validate_state_connection_invariants<V>(
+fn validate_state_connection_invariants<F>(
     spec: &ScenarioSpec,
     edge_id: &EdgeId,
     edge: &EdgeSpec,
     state: &StateConnection,
-    input: impl Fn(&str) -> V,
-) -> Result<Option<CompiledExpr<V>>, SetupError> {
+    compile: impl Fn(&str) -> Result<F, ExprError>,
+) -> Result<Option<F>, SetupError> {
     let formula = state.formula().trim();
     if formula.is_empty() {
         return Err(SetupError::InvalidParameter {
@@ -788,7 +798,7 @@ fn validate_state_connection_invariants<V>(
 
     let expression = if matches!(state.role(), StateConnectionRole::Modifier) {
         let name = || format!("edges.{edge_id}.connection.state.formula");
-        Some(validate_formula(name, formula, input)?)
+        Some(compile(formula).map_err(|error| invalid_formula(name(), error))?)
     } else {
         None
     };
@@ -883,15 +893,8 @@ fn formula_has_explicit_sign(formula: &str) -> bool {
     matches!(formula.chars().next(), Some('+') | Some('-'))
 }
 
-fn validate_formula<V>(
-    name: impl Fn() -> String,
-    formula: &str,
-    input: impl Fn(&str) -> V,
-) -> Result<CompiledExpr<V>, SetupError> {
-    ExprRuntime::new().compile_with(formula, input).map_err(|error| SetupError::InvalidParameter {
-        name: name(),
-        reason: format!("invalid expression: {error}"),
-    })
+fn invalid_formula(name: String, error: ExprError) -> SetupError {
+    SetupError::InvalidParameter { name, reason: format!("invalid expression: {error}") }
 }
 
 fn is_whole_number(value: f64) -> bool {

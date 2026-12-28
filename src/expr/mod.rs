@@ -39,27 +39,93 @@ pub struct ExprRuntime;
 
 #[derive(Debug, Clone, PartialEq)]
 /// Compiled expression AST for repeated deterministic evaluation.
-///
-/// Variables are names unless [`ExprRuntime::compile_with`] or
-/// [`CompiledExpr::bind`] turns them into inputs a caller can read without
-/// comparing strings.
-pub(crate) struct CompiledExpr<V = String> {
-    ast: Expr<V>,
+pub(crate) struct CompiledExpr {
+    ast: Expr,
 }
 
 impl CompiledExpr {
-    pub(crate) fn bind<V>(&self, mut input: impl FnMut(&str) -> V) -> CompiledExpr<V> {
-        CompiledExpr { ast: self.ast.bind(&mut input) }
+    /// Flattens the expression, turning each variable name into a caller's input.
+    pub(crate) fn program<V>(&self, variable: impl Fn(&str) -> V) -> Program<V> {
+        let mut builder = ProgramBuilder::new(variable);
+        self.ast.rebuild(&mut builder);
+        builder.finish()
     }
-}
 
-impl<V> CompiledExpr<V> {
     /// Evaluates the expression, reading each variable through `resolve`.
     pub(crate) fn evaluate(
         &self,
-        mut resolve: impl FnMut(&V) -> Result<f64, ExprError>,
+        mut resolve: impl FnMut(&String) -> Result<f64, ExprError>,
     ) -> Result<f64, ExprError> {
         eval_node(&self.ast, &mut resolve)
+    }
+}
+
+/// Expression flattened to postfix order for the run loop. Evaluates to the same
+/// values and errors as its [`CompiledExpr`], without recursion or name lookups.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Program<V> {
+    ops: Box<[Op<V>]>,
+    /// Most values the stack ever holds.
+    depth: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Op<V> {
+    Number(f64),
+    Variable(V),
+    Negate,
+    Binary(BinaryOp),
+    Call { name: Function, args: usize },
+}
+
+impl<V> Program<V> {
+    /// Parses an expression, turning each variable name into a caller's input.
+    pub(crate) fn parse(expression: &str, variable: impl Fn(&str) -> V) -> Result<Self, ExprError> {
+        let mut builder = ProgramBuilder::new(variable);
+        parse(expression, &mut builder)?;
+        Ok(builder.finish())
+    }
+
+    /// Evaluates the program, reading each variable through `resolve`.
+    pub(crate) fn evaluate(
+        &self,
+        resolve: impl Fn(&V) -> Result<f64, ExprError>,
+    ) -> Result<f64, ExprError> {
+        const INLINE_DEPTH: usize = 8;
+        let mut inline = [0.0; INLINE_DEPTH];
+        let mut heap = Vec::new();
+        let stack = if self.depth <= INLINE_DEPTH {
+            inline.as_mut_slice()
+        } else {
+            heap.resize(self.depth, 0.0);
+            heap.as_mut_slice()
+        };
+
+        let mut len = 0;
+        for op in &self.ops {
+            let value = match op {
+                Op::Number(value) => *value,
+                Op::Variable(variable) => resolve(variable)?,
+                Op::Negate => {
+                    len -= 1;
+                    -stack[len]
+                }
+                Op::Binary(op) => {
+                    len -= 2;
+                    op.apply(stack[len], stack[len + 1])?
+                }
+                Op::Call { name, args } => {
+                    len -= args;
+                    name.call(&stack[len..len + args])?
+                }
+            };
+            if !value.is_finite() {
+                return Err(ExprError::NonFiniteResult);
+            }
+            stack[len] = value;
+            len += 1;
+        }
+        Ok(stack[0])
     }
 }
 
@@ -80,21 +146,7 @@ impl ExprRuntime {
 
     /// Parses an expression once for reuse across repeated evaluations.
     pub(crate) fn compile(&self, expression: &str) -> Result<CompiledExpr, ExprError> {
-        self.compile_with(expression, str::to_string)
-    }
-
-    /// Parses an expression, turning each variable name into a caller's input.
-    pub(crate) fn compile_with<V>(
-        &self,
-        expression: &str,
-        variable: impl Fn(&str) -> V,
-    ) -> Result<CompiledExpr<V>, ExprError> {
-        let trimmed = expression.trim();
-        if trimmed.is_empty() {
-            return Err(ExprError::Empty);
-        }
-
-        let ast = Parser::new(trimmed, variable)?.parse()?;
+        let ast = parse(expression, &mut TreeBuilder)?;
         Ok(CompiledExpr { ast })
     }
 
@@ -149,32 +201,125 @@ impl ExprRuntime {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Expr<V = String> {
+enum Expr {
     Number(f64),
-    Variable(V),
-    Unary { op: UnaryOp, value: Box<Expr<V>> },
-    Binary { op: BinaryOp, left: Box<Expr<V>>, right: Box<Expr<V>> },
-    Call { name: Function, args: Vec<Expr<V>> },
+    Variable(String),
+    Unary { op: UnaryOp, value: Box<Expr> },
+    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
+    Call { name: Function, args: Vec<Expr> },
 }
 
 impl Expr {
-    fn bind<V>(&self, input: &mut impl FnMut(&str) -> V) -> Expr<V> {
+    /// Replays this expression into another builder, as if it were parsed again.
+    fn rebuild<B: Builder>(&self, builder: &mut B) -> B::Node {
         match self {
-            Expr::Number(value) => Expr::Number(*value),
-            Expr::Variable(name) => Expr::Variable(input(name)),
+            Expr::Number(value) => builder.number(*value),
+            Expr::Variable(name) => builder.variable(name),
             Expr::Unary { op, value } => {
-                Expr::Unary { op: *op, value: Box::new(value.bind(input)) }
+                let value = value.rebuild(builder);
+                builder.unary(*op, value)
             }
-            Expr::Binary { op, left, right } => Expr::Binary {
-                op: *op,
-                left: Box::new(left.bind(input)),
-                right: Box::new(right.bind(input)),
-            },
-            Expr::Call { name, args } => Expr::Call {
-                name: name.clone(),
-                args: args.iter().map(|arg| arg.bind(input)).collect(),
-            },
+            Expr::Binary { op, left, right } => {
+                let left = left.rebuild(builder);
+                let right = right.rebuild(builder);
+                builder.binary(*op, left, right)
+            }
+            Expr::Call { name, args } => {
+                let args = args.iter().map(|arg| arg.rebuild(builder)).collect();
+                builder.call(name.name(), args)
+            }
         }
+    }
+}
+
+/// Receives the parts of an expression as they are parsed, operands first.
+trait Builder {
+    type Node;
+
+    fn number(&mut self, value: f64) -> Self::Node;
+    fn variable(&mut self, name: &str) -> Self::Node;
+    fn unary(&mut self, op: UnaryOp, value: Self::Node) -> Self::Node;
+    fn binary(&mut self, op: BinaryOp, left: Self::Node, right: Self::Node) -> Self::Node;
+    fn call(&mut self, name: &str, args: Vec<Self::Node>) -> Self::Node;
+}
+
+struct TreeBuilder;
+
+impl Builder for TreeBuilder {
+    type Node = Expr;
+
+    fn number(&mut self, value: f64) -> Expr {
+        Expr::Number(value)
+    }
+
+    fn variable(&mut self, name: &str) -> Expr {
+        Expr::Variable(name.to_string())
+    }
+
+    fn unary(&mut self, op: UnaryOp, value: Expr) -> Expr {
+        Expr::Unary { op, value: Box::new(value) }
+    }
+
+    fn binary(&mut self, op: BinaryOp, left: Expr, right: Expr) -> Expr {
+        Expr::Binary { op, left: Box::new(left), right: Box::new(right) }
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Expr>) -> Expr {
+        Expr::Call { name: Function::from_name(name), args }
+    }
+}
+
+/// Emits postfix operations; the nodes themselves carry nothing.
+struct ProgramBuilder<V, F> {
+    variable: F,
+    ops: Vec<Op<V>>,
+    len: usize,
+    depth: usize,
+}
+
+impl<V, F: Fn(&str) -> V> ProgramBuilder<V, F> {
+    fn new(variable: F) -> Self {
+        Self { variable, ops: Vec::new(), len: 0, depth: 0 }
+    }
+
+    /// Appends an operation that replaces `operands` stack values with its result.
+    fn emit(&mut self, op: Op<V>, operands: usize) {
+        self.ops.push(op);
+        self.len = self.len - operands + 1;
+        self.depth = self.depth.max(self.len);
+    }
+
+    fn finish(self) -> Program<V> {
+        Program { ops: self.ops.into_boxed_slice(), depth: self.depth }
+    }
+}
+
+impl<V, F: Fn(&str) -> V> Builder for ProgramBuilder<V, F> {
+    type Node = ();
+
+    fn number(&mut self, value: f64) {
+        self.emit(Op::Number(value), 0);
+    }
+
+    fn variable(&mut self, name: &str) {
+        let variable = (self.variable)(name);
+        self.emit(Op::Variable(variable), 0);
+    }
+
+    fn unary(&mut self, op: UnaryOp, (): ()) {
+        match op {
+            UnaryOp::Plus => {}
+            UnaryOp::Minus => self.emit(Op::Negate, 1),
+        }
+    }
+
+    fn binary(&mut self, op: BinaryOp, (): (), (): ()) {
+        self.emit(Op::Binary(op), 2);
+    }
+
+    fn call(&mut self, name: &str, args: Vec<()>) {
+        let args = args.len();
+        self.emit(Op::Call { name: Function::from_name(name), args }, args);
     }
 }
 
@@ -465,20 +610,26 @@ impl<'a> Lexer<'a> {
     }
 }
 
-struct Parser<'a, F> {
-    lexer: Lexer<'a>,
-    current: (Token<'a>, usize),
-    variable: F,
-}
-
-impl<'a, V, F: Fn(&str) -> V> Parser<'a, F> {
-    fn new(input: &'a str, variable: F) -> Result<Self, ExprError> {
-        let mut lexer = Lexer::new(input);
-        let current = lexer.next_token()?;
-        Ok(Self { lexer, current, variable })
+/// Parses an expression into `builder` and returns the node for the whole of it.
+fn parse<B: Builder>(expression: &str, builder: &mut B) -> Result<B::Node, ExprError> {
+    let trimmed = expression.trim();
+    if trimmed.is_empty() {
+        return Err(ExprError::Empty);
     }
 
-    fn parse(mut self) -> Result<Expr<V>, ExprError> {
+    let mut lexer = Lexer::new(trimmed);
+    let current = lexer.next_token()?;
+    Parser { lexer, current, builder }.parse()
+}
+
+struct Parser<'a, B> {
+    lexer: Lexer<'a>,
+    current: (Token<'a>, usize),
+    builder: &'a mut B,
+}
+
+impl<B: Builder> Parser<'_, B> {
+    fn parse(mut self) -> Result<B::Node, ExprError> {
         let expr = self.parse_expression()?;
         if !matches!(self.current.0, Token::End) {
             return Err(ExprError::UnexpectedToken {
@@ -489,11 +640,11 @@ impl<'a, V, F: Fn(&str) -> V> Parser<'a, F> {
         Ok(expr)
     }
 
-    fn parse_expression(&mut self) -> Result<Expr<V>, ExprError> {
+    fn parse_expression(&mut self) -> Result<B::Node, ExprError> {
         self.parse_comparison()
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr<V>, ExprError> {
+    fn parse_comparison(&mut self) -> Result<B::Node, ExprError> {
         let mut left = self.parse_additive()?;
         loop {
             let op = match self.current.0 {
@@ -507,12 +658,12 @@ impl<'a, V, F: Fn(&str) -> V> Parser<'a, F> {
             };
             self.bump()?;
             let right = self.parse_additive()?;
-            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+            left = self.builder.binary(op, left, right);
         }
         Ok(left)
     }
 
-    fn parse_additive(&mut self) -> Result<Expr<V>, ExprError> {
+    fn parse_additive(&mut self) -> Result<B::Node, ExprError> {
         let mut left = self.parse_term()?;
         loop {
             let op = match self.current.0 {
@@ -522,12 +673,12 @@ impl<'a, V, F: Fn(&str) -> V> Parser<'a, F> {
             };
             self.bump()?;
             let right = self.parse_term()?;
-            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+            left = self.builder.binary(op, left, right);
         }
         Ok(left)
     }
 
-    fn parse_term(&mut self) -> Result<Expr<V>, ExprError> {
+    fn parse_term(&mut self) -> Result<B::Node, ExprError> {
         let mut left = self.parse_unary()?;
         loop {
             let op = match self.current.0 {
@@ -538,30 +689,32 @@ impl<'a, V, F: Fn(&str) -> V> Parser<'a, F> {
             };
             self.bump()?;
             let right = self.parse_unary()?;
-            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+            left = self.builder.binary(op, left, right);
         }
         Ok(left)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr<V>, ExprError> {
+    fn parse_unary(&mut self) -> Result<B::Node, ExprError> {
         match self.current.0 {
             Token::Plus => {
                 self.bump()?;
-                Ok(Expr::Unary { op: UnaryOp::Plus, value: Box::new(self.parse_unary()?) })
+                let value = self.parse_unary()?;
+                Ok(self.builder.unary(UnaryOp::Plus, value))
             }
             Token::Minus => {
                 self.bump()?;
-                Ok(Expr::Unary { op: UnaryOp::Minus, value: Box::new(self.parse_unary()?) })
+                let value = self.parse_unary()?;
+                Ok(self.builder.unary(UnaryOp::Minus, value))
             }
             _ => self.parse_primary(),
         }
     }
 
-    fn parse_primary(&mut self) -> Result<Expr<V>, ExprError> {
+    fn parse_primary(&mut self) -> Result<B::Node, ExprError> {
         match self.current.0 {
             Token::Number(value) => {
                 self.bump()?;
-                Ok(Expr::Number(value))
+                Ok(self.builder.number(value))
             }
             Token::Ident(name) => {
                 self.bump()?;
@@ -579,9 +732,9 @@ impl<'a, V, F: Fn(&str) -> V> Parser<'a, F> {
                         }
                     }
                     self.expect(Token::RParen)?;
-                    Ok(Expr::Call { name: Function::from_name(name), args })
+                    Ok(self.builder.call(name, args))
                 } else {
-                    Ok(Expr::Variable((self.variable)(name)))
+                    Ok(self.builder.variable(name))
                 }
             }
             Token::LParen => {
@@ -618,9 +771,9 @@ fn named_value(variables: &BTreeMap<String, f64>, name: &String) -> Result<f64, 
     variables.get(name).copied().ok_or_else(|| ExprError::UnknownVariable { name: name.clone() })
 }
 
-fn eval_node<V, F>(expr: &Expr<V>, resolve: &mut F) -> Result<f64, ExprError>
+fn eval_node<F>(expr: &Expr, resolve: &mut F) -> Result<f64, ExprError>
 where
-    F: FnMut(&V) -> Result<f64, ExprError>,
+    F: FnMut(&String) -> Result<f64, ExprError>,
 {
     let value = match expr {
         Expr::Number(value) => *value,
@@ -635,31 +788,15 @@ where
         Expr::Binary { op, left, right } => {
             let lhs = eval_node(left, resolve)?;
             let rhs = eval_node(right, resolve)?;
-            match op {
-                BinaryOp::Add => lhs + rhs,
-                BinaryOp::Sub => lhs - rhs,
-                BinaryOp::Mul => lhs * rhs,
-                BinaryOp::Div => {
-                    if rhs == 0.0 {
-                        return Err(ExprError::DivisionByZero);
-                    }
-                    lhs / rhs
-                }
-                BinaryOp::Mod => {
-                    if rhs == 0.0 {
-                        return Err(ExprError::DivisionByZero);
-                    }
-                    lhs % rhs
-                }
-                BinaryOp::Greater => bool_to_f64(lhs > rhs),
-                BinaryOp::GreaterEqual => bool_to_f64(lhs >= rhs),
-                BinaryOp::Less => bool_to_f64(lhs < rhs),
-                BinaryOp::LessEqual => bool_to_f64(lhs <= rhs),
-                BinaryOp::Equal => bool_to_f64(lhs == rhs),
-                BinaryOp::NotEqual => bool_to_f64(lhs != rhs),
-            }
+            op.apply(lhs, rhs)?
         }
-        Expr::Call { name, args } => eval_call(name, args, resolve)?,
+        Expr::Call { name, args } => {
+            let args = args
+                .iter()
+                .map(|arg| eval_node(arg, resolve))
+                .collect::<Result<SmallVec<[f64; 4]>, _>>()?;
+            name.call(&args)?
+        }
     };
 
     if value.is_finite() {
@@ -669,33 +806,47 @@ where
     }
 }
 
-fn eval_call<V, F>(name: &Function, args: &[Expr<V>], resolve: &mut F) -> Result<f64, ExprError>
-where
-    F: FnMut(&V) -> Result<f64, ExprError>,
-{
-    let evaluated = args
-        .iter()
-        .map(|arg| eval_node(arg, resolve))
-        .collect::<Result<SmallVec<[f64; 4]>, _>>()?;
+impl BinaryOp {
+    #[inline]
+    fn apply(self, lhs: f64, rhs: f64) -> Result<f64, ExprError> {
+        Ok(match self {
+            BinaryOp::Add => lhs + rhs,
+            BinaryOp::Sub => lhs - rhs,
+            BinaryOp::Mul => lhs * rhs,
+            BinaryOp::Div | BinaryOp::Mod if rhs == 0.0 => return Err(ExprError::DivisionByZero),
+            BinaryOp::Div => lhs / rhs,
+            BinaryOp::Mod => lhs % rhs,
+            BinaryOp::Greater => bool_to_f64(lhs > rhs),
+            BinaryOp::GreaterEqual => bool_to_f64(lhs >= rhs),
+            BinaryOp::Less => bool_to_f64(lhs < rhs),
+            BinaryOp::LessEqual => bool_to_f64(lhs <= rhs),
+            BinaryOp::Equal => bool_to_f64(lhs == rhs),
+            BinaryOp::NotEqual => bool_to_f64(lhs != rhs),
+        })
+    }
+}
 
-    match name {
-        Function::Log => log_fn(&evaluated),
-        Function::Ln => unary("ln", &evaluated, f64::ln),
-        Function::Exp => unary("exp", &evaluated, f64::exp),
-        Function::Abs => unary("abs", &evaluated, f64::abs),
-        Function::Floor => unary("floor", &evaluated, f64::floor),
-        Function::Ceil => unary("ceil", &evaluated, f64::ceil),
-        Function::Round => unary("round", &evaluated, f64::round),
-        Function::Sqrt => unary("sqrt", &evaluated, f64::sqrt),
-        Function::Mod => modulo("mod", &evaluated),
-        Function::Min => binary("min", &evaluated, f64::min),
-        Function::Max => binary("max", &evaluated, f64::max),
-        Function::Pow => binary("pow", &evaluated, f64::powf),
-        // `f64::clamp` panics if min > max; normalize so inverted expr args never panic.
-        Function::Clamp => {
-            ternary("clamp", &evaluated, |value, a, b| value.clamp(a.min(b), a.max(b)))
+impl Function {
+    fn call(&self, args: &[f64]) -> Result<f64, ExprError> {
+        match self {
+            Function::Log => log_fn(args),
+            Function::Ln => unary("ln", args, f64::ln),
+            Function::Exp => unary("exp", args, f64::exp),
+            Function::Abs => unary("abs", args, f64::abs),
+            Function::Floor => unary("floor", args, f64::floor),
+            Function::Ceil => unary("ceil", args, f64::ceil),
+            Function::Round => unary("round", args, f64::round),
+            Function::Sqrt => unary("sqrt", args, f64::sqrt),
+            Function::Mod => modulo("mod", args),
+            Function::Min => binary("min", args, f64::min),
+            Function::Max => binary("max", args, f64::max),
+            Function::Pow => binary("pow", args, f64::powf),
+            // `f64::clamp` panics if min > max; normalize so inverted expr args never panic.
+            Function::Clamp => {
+                ternary("clamp", args, |value, a, b| value.clamp(a.min(b), a.max(b)))
+            }
+            Function::Unknown(name) => Err(ExprError::UnknownFunction { name: name.clone() }),
         }
-        Function::Unknown(name) => Err(ExprError::UnknownFunction { name: name.clone() }),
     }
 }
 
