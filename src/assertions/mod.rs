@@ -370,7 +370,7 @@ fn observe_batch_scalar(
                     None => (sum, count),
                 }
             });
-            let value = (count > 0).then(|| sum / count as f64);
+            let value = (count > 0).then_some(sum / count as f64);
             scalar_observation(metric, context, value)
         }
         MetricSelector::Step(step) => {

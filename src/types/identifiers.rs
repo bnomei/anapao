@@ -82,6 +82,8 @@ macro_rules! define_identifier {
             }
         }
 
+        // Part of the public API, like `TryFrom<String>` below.
+        #[allow(clippy::try_from_instead_of_from_str)]
         impl TryFrom<&str> for $name {
             type Error = IdentifierError;
 
