@@ -243,8 +243,24 @@ pub fn sample_weighted_index(weights: &[f64], rng: &mut BaseRng) -> Result<usize
     Ok(weighted_index_sampler(weights)?.sample(rng))
 }
 
-/// Samples a boolean outcome from a percent chance in `[0, +inf)`.
-pub fn sample_chance_percent(percent: f64, rng: &mut BaseRng) -> Result<bool, SetupError> {
+/// Percent chance for repeated draws; a certain outcome never draws.
+#[derive(Debug)]
+pub(crate) enum ChanceSampler {
+    Certain(bool),
+    Draw(Bernoulli),
+}
+
+impl ChanceSampler {
+    pub(crate) fn sample(&self, rng: &mut BaseRng) -> bool {
+        match self {
+            Self::Certain(outcome) => *outcome,
+            Self::Draw(distribution) => distribution.sample(rng),
+        }
+    }
+}
+
+/// Validates a percent chance in `[0, +inf)` and builds its sampler.
+pub(crate) fn chance_sampler(percent: f64) -> Result<ChanceSampler, SetupError> {
     if !percent.is_finite() || percent < 0.0 {
         return Err(invalid_parameter(
             "chance.percent",
@@ -253,17 +269,20 @@ pub fn sample_chance_percent(percent: f64, rng: &mut BaseRng) -> Result<bool, Se
     }
 
     if percent <= 0.0 {
-        return Ok(false);
+        return Ok(ChanceSampler::Certain(false));
     }
     if percent >= 100.0 {
-        return Ok(true);
+        return Ok(ChanceSampler::Certain(true));
     }
 
-    let probability = percent / 100.0;
-    let distribution = Bernoulli::new(probability).map_err(|err| {
+    Bernoulli::new(percent / 100.0).map(ChanceSampler::Draw).map_err(|err| {
         invalid_parameter("chance.percent", format!("invalid chance percent distribution: {err}"))
-    })?;
-    Ok(distribution.sample(rng))
+    })
+}
+
+/// Samples a boolean outcome from a percent chance in `[0, +inf)`.
+pub fn sample_chance_percent(percent: f64, rng: &mut BaseRng) -> Result<bool, SetupError> {
+    Ok(chance_sampler(percent)?.sample(rng))
 }
 
 /// Validates and samples one value from a stochastic spec.

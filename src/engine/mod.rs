@@ -23,8 +23,8 @@ use crate::plan::{
 };
 use crate::rng::{rng_from_seed, BaseRng};
 use crate::stochastic::{
-    sample_chance_percent, sample_closed_interval, sample_from_list, sample_from_matrix,
-    weighted_index_sampler, WeightedIndexSampler,
+    chance_sampler, sample_closed_interval, sample_from_list, sample_from_matrix,
+    weighted_index_sampler, ChanceSampler, WeightedIndexSampler,
 };
 use crate::types::{
     AggregationConfig, CaptureConfig, CaptureSchedule, MetricKey, NodeSnapshot, RunConfig,
@@ -443,13 +443,55 @@ impl LazyRng {
 #[derive(Debug)]
 struct GateRuntimeState {
     rng: LazyRng,
-    /// Weighted round-robin score per gate node and lane from its last routing.
-    balancers: BTreeMap<usize, Vec<(Option<EdgeIndex>, f64)>>,
+    /// Weighted round-robin history per gate node.
+    balancers: BTreeMap<usize, Balancer>,
+    /// Weights and sampling table of each gate node's last weighted routing.
+    samplers: BTreeMap<usize, (LaneWeights, WeightedIndexSampler)>,
+}
+
+type LaneWeights = SmallVec<[f64; 8]>;
+
+/// Scores of the lanes one gate last routed through.
+#[derive(Debug, Default)]
+struct Balancer {
+    edges: Vec<Option<EdgeIndex>>,
+    scores: Vec<f64>,
+}
+
+impl Balancer {
+    /// Takes over new lanes: ones that sat out keep no history, new ones start at zero.
+    fn follow(&mut self, lanes: &[GateRoutingLane]) {
+        if self.edges.iter().copied().eq(lanes.iter().map(GateRoutingLane::edge)) {
+            return;
+        }
+        let edges = lanes.iter().map(GateRoutingLane::edge).collect::<Vec<_>>();
+        self.scores = edges
+            .iter()
+            .map(|edge| {
+                let known = self.edges.iter().position(|key| key == edge);
+                known.map_or(0.0, |position| self.scores[position])
+            })
+            .collect();
+        self.edges = edges;
+    }
+
+    /// Whether `tokens` picks only ever produce small whole scores, which neither
+    /// rounding nor the tie margin can affect.
+    fn stays_whole(&self, lanes: &[GateRoutingLane], total_weight: f64, tokens: u64) -> bool {
+        let largest = self.scores.iter().fold(0.0, |largest: f64, score| largest.max(score.abs()));
+        largest + tokens as f64 * total_weight <= WHOLE_NUMBER_LIMIT
+            && self.scores.iter().all(|score| is_small_whole(*score))
+            && lanes.iter().all(|lane| is_small_whole(lane.weight))
+    }
 }
 
 impl GateRuntimeState {
     fn from_seed(seed: u64) -> Self {
-        Self { rng: LazyRng::new(seed ^ GATE_RNG_SALT), balancers: BTreeMap::new() }
+        Self {
+            rng: LazyRng::new(seed ^ GATE_RNG_SALT),
+            balancers: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+        }
     }
 
     /// Resolves what every token of one routing pass shares: weights and tables.
@@ -458,6 +500,7 @@ impl GateRuntimeState {
         gate: usize,
         mode: GateRoutingMode,
         lanes: &[GateRoutingLane],
+        tokens: u64,
     ) -> GatePicker<'_> {
         match mode {
             GateRoutingMode::Deterministic => {
@@ -466,21 +509,16 @@ impl GateRuntimeState {
                     return GatePicker::Closed;
                 }
 
-                // Lanes that sat out keep no history; new lanes start at zero.
-                let scores = self.balancers.entry(gate).or_default();
-                let known = std::mem::take(scores);
-                scores.extend(lanes.iter().map(|lane| {
-                    let edge = lane.edge();
-                    let score = known.iter().find(|(key, _)| *key == edge);
-                    (edge, score.map_or(0.0, |(_, score)| *score))
-                }));
-                GatePicker::Balanced { scores, total_weight }
+                let balancer = self.balancers.entry(gate).or_default();
+                balancer.follow(lanes);
+                let whole = balancer.stays_whole(lanes, total_weight, tokens);
+                GatePicker::Balanced { scores: &mut balancer.scores, total_weight, whole }
             }
-            GateRoutingMode::Chance => self.chance_picker(lanes),
+            GateRoutingMode::Chance => self.chance_picker(gate, lanes),
         }
     }
 
-    fn chance_picker(&mut self, lanes: &[GateRoutingLane]) -> GatePicker<'_> {
+    fn chance_picker(&mut self, gate: usize, lanes: &[GateRoutingLane]) -> GatePicker<'_> {
         if lanes.len() == 2 {
             let edge = lanes.iter().position(|lane| lane.target.is_some());
             let drop = lanes.iter().position(|lane| lane.target.is_none());
@@ -489,17 +527,27 @@ impl GateRuntimeState {
                 let total = canonicalize_float(edge_weight + lanes[drop].weight.max(0.0));
                 if total > 0.0 {
                     let percent = canonicalize_float(edge_weight / total * 100.0);
-                    return GatePicker::Percent { percent, edge, drop, rng: self.rng.get() };
+                    return match chance_sampler(percent) {
+                        Ok(chance) => {
+                            GatePicker::Percent { chance, edge, drop, rng: self.rng.get() }
+                        }
+                        Err(_) => GatePicker::Closed,
+                    };
                 }
             }
         }
 
-        let weights =
-            lanes.iter().map(|lane| canonicalize_float(lane.weight.max(0.0))).collect::<Vec<_>>();
-        match weighted_index_sampler(&weights) {
-            Ok(sampler) => GatePicker::Weighted { sampler, rng: self.rng.get() },
-            Err(_) => GatePicker::Closed,
+        let weights = lanes
+            .iter()
+            .map(|lane| canonicalize_float(lane.weight.max(0.0)))
+            .collect::<LaneWeights>();
+        if !self.samplers.get(&gate).is_some_and(|(known, _)| *known == weights) {
+            let Ok(sampler) = weighted_index_sampler(&weights) else {
+                return GatePicker::Closed;
+            };
+            self.samplers.insert(gate, (weights, sampler));
         }
+        GatePicker::Weighted { sampler: &self.samplers[&gate].1, rng: self.rng.get() }
     }
 }
 
@@ -509,17 +557,19 @@ enum GatePicker<'a> {
     /// No lane can ever be picked.
     Closed,
     Balanced {
-        scores: &'a mut [(Option<EdgeIndex>, f64)],
+        scores: &'a mut [f64],
         total_weight: f64,
+        /// See [`Balancer::stays_whole`].
+        whole: bool,
     },
     Percent {
-        percent: f64,
+        chance: ChanceSampler,
         edge: usize,
         drop: usize,
         rng: &'a mut BaseRng,
     },
     Weighted {
-        sampler: WeightedIndexSampler,
+        sampler: &'a WeightedIndexSampler,
         rng: &'a mut BaseRng,
     },
 }
@@ -528,28 +578,45 @@ impl GatePicker<'_> {
     fn pick(&mut self, lanes: &[GateRoutingLane]) -> Option<usize> {
         match self {
             Self::Closed => None,
-            Self::Balanced { scores, total_weight } => {
-                let mut selected = None::<usize>;
-                let mut selected_score = f64::NEG_INFINITY;
-                for (index, ((_, score), lane)) in scores.iter_mut().zip(lanes).enumerate() {
-                    *score = canonicalize_float(*score + lane.weight);
-                    if *score > selected_score + f64::EPSILON {
-                        selected_score = *score;
-                        selected = Some(index);
-                    }
-                }
-
-                let (_, score) = &mut scores[selected?];
-                *score = canonicalize_float(*score - *total_weight);
-                selected
+            Self::Balanced { scores, total_weight, whole } => {
+                let selected = if *whole {
+                    heaviest_whole_lane(scores, lanes)
+                } else {
+                    heaviest_lane(scores, lanes)
+                }?;
+                scores[selected] = canonicalize_float(scores[selected] - *total_weight);
+                Some(selected)
             }
-            Self::Percent { percent, edge, drop, rng } => {
-                let route_to_edge = sample_chance_percent(*percent, rng).ok()?;
-                Some(if route_to_edge { *edge } else { *drop })
+            Self::Percent { chance, edge, drop, rng } => {
+                Some(if chance.sample(rng) { *edge } else { *drop })
             }
             Self::Weighted { sampler, rng } => Some(sampler.sample(rng)),
         }
     }
+}
+
+/// Adds every lane's weight to its score and returns the first highest one.
+fn heaviest_lane(scores: &mut [f64], lanes: &[GateRoutingLane]) -> Option<usize> {
+    let mut selected = None;
+    let mut selected_score = f64::NEG_INFINITY;
+    for (index, (score, lane)) in scores.iter_mut().zip(lanes).enumerate() {
+        *score = canonicalize_float(*score + lane.weight);
+        if *score > selected_score + f64::EPSILON {
+            selected_score = *score;
+            selected = Some(index);
+        }
+    }
+    selected
+}
+
+/// Does the same as [`heaviest_lane`] for scores that [stay whole](Balancer::stays_whole).
+fn heaviest_whole_lane(scores: &mut [f64], lanes: &[GateRoutingLane]) -> Option<usize> {
+    let mut highest = f64::NEG_INFINITY;
+    for (score, lane) in scores.iter_mut().zip(lanes) {
+        *score += lane.weight;
+        highest = if *score > highest { *score } else { highest };
+    }
+    scores.iter().position(|score| *score == highest)
 }
 
 fn total_lane_weight(lanes: &[GateRoutingLane]) -> f64 {
@@ -1240,7 +1307,7 @@ fn apply_gate_edge_group<C: RunCollector>(
         return Ok(false);
     }
 
-    let mut picker = gates.picker(gate, mode, &lanes);
+    let mut picker = gates.picker(gate, mode, &lanes, available_tokens);
     let mut acted = false;
     for _ in 0..available_tokens {
         let Some(lane) = picker.pick(&lanes).map(|index| &lanes[index]) else {
@@ -1864,7 +1931,7 @@ mod tests {
             |edge: usize| GateRoutingLane { target: Some((EdgeIndex::new(edge), 0)), weight: 1.0 };
 
         let mut pick = |lanes: &[GateRoutingLane]| {
-            gates.picker(0, GateRoutingMode::Deterministic, lanes).pick(lanes)
+            gates.picker(0, GateRoutingMode::Deterministic, lanes, 1).pick(lanes)
         };
 
         let first = pick(&[lane(0), lane(1)]).expect("first pick should exist");
