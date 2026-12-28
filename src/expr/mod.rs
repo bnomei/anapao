@@ -376,6 +376,11 @@ impl<V, F: Fn(&str) -> V> Builder for ProgramBuilder<V, F> {
 
     fn call(&mut self, name: &str, args: Vec<()>) {
         let (name, args) = (Function::from_name(name), args.len());
+        match (&name, args) {
+            (Function::Min, 2) => return self.binary(BinaryOp::Min, (), ()),
+            (Function::Max, 2) => return self.binary(BinaryOp::Max, (), ()),
+            _ => {}
+        }
         if !self.fold(args, |values| name.call(values)) {
             self.emit(Op::Call { name, args }, args);
         }
@@ -467,6 +472,9 @@ enum BinaryOp {
     LessEqual,
     Equal,
     NotEqual,
+    /// `min` and `max` calls with two arguments; only programs treat them as operators.
+    Min,
+    Max,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -885,6 +893,8 @@ impl BinaryOp {
             BinaryOp::LessEqual => bool_to_f64(lhs <= rhs),
             BinaryOp::Equal => bool_to_f64(lhs == rhs),
             BinaryOp::NotEqual => bool_to_f64(lhs != rhs),
+            BinaryOp::Min => lhs.min(rhs),
+            BinaryOp::Max => lhs.max(rhs),
         })
     }
 }

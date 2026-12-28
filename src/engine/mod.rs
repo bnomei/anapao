@@ -1558,7 +1558,8 @@ struct FormulaScope<'a> {
 }
 
 impl FormulaScope<'_> {
-    fn read(&self, input: &FormulaInput) -> Result<f64, ExprError> {
+    /// Returns `None` for a name without a value.
+    fn read(&self, input: &FormulaInput) -> Option<f64> {
         let value = match input {
             FormulaInput::Origin => self.origin,
             FormulaInput::Destination => self.destination,
@@ -1568,17 +1569,22 @@ impl FormulaScope<'_> {
             FormulaInput::Nodes => self.state.node_values.len() as f64,
             FormulaInput::Total => total_node_value(self.state),
             FormulaInput::PositiveTotal => total_node_value(self.state).max(0.0),
-            FormulaInput::Variable(slot) => {
-                return self.variables[*slot].ok_or_else(|| {
-                    let name = self.compiled.variables().sources.keys().nth(*slot);
-                    ExprError::UnknownVariable { name: name.cloned().unwrap_or_default() }
-                });
-            }
-            FormulaInput::Undefined(name) => {
-                return Err(ExprError::UnknownVariable { name: name.to_string() });
-            }
+            FormulaInput::Variable(slot) => return self.variables[*slot],
+            FormulaInput::Undefined(_) => return None,
         };
-        Ok(canonicalize_float(value))
+        Some(canonicalize_float(value))
+    }
+
+    #[cold]
+    fn unknown_variable(&self, input: &FormulaInput) -> ExprError {
+        let name = match input {
+            FormulaInput::Variable(slot) => {
+                self.compiled.variables().sources.keys().nth(*slot).cloned().unwrap_or_default()
+            }
+            FormulaInput::Undefined(name) => name.to_string(),
+            _ => unreachable!("every other input has a value"),
+        };
+        ExprError::UnknownVariable { name }
     }
 }
 
@@ -1592,7 +1598,7 @@ fn evaluate_formula(
         reason: "expression was not compiled".to_string(),
     })?;
     let value = formula
-        .evaluate(|input| scope.read(input))
+        .evaluate(|input| scope.read(input).ok_or_else(|| scope.unknown_variable(input)))
         .map_err(|error| formula_run_error(name(), error))?;
     Ok(canonicalize_float(value))
 }
